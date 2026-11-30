@@ -1,0 +1,10 @@
+node_modules/
+wrangler.jsonc
+.wrangler/
+.env
+.env.*
+*.dpapi
+*.pem
+*.key
+*.log
+.DS_Store

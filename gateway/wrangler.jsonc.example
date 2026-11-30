@@ -1,0 +1,25 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "agentdock-universal-gateway",
+  "main": "worker.mjs",
+  "compatibility_date": "2026-10-28",
+  "vars": {
+    "PUBLIC_ORIGIN": "https://your-gateway.workers.dev",
+    "PERSISTENT_REFRESH": "true",
+    "GEMINI_SANITIZE_SCHEMAS": "true"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "GATEWAY",
+        "class_name": "UniversalGatewayDO"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["UniversalGatewayDO"]
+    }
+  ]
+}

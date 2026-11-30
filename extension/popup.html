@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>AgentDock Universal Bridge</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div class="title-row">
+        <span class="dot" id="statusDot"></span>
+        <h1>AgentDock Universal Bridge</h1>
+      </div>
+      <span class="badge" id="versionBadge">未检测</span>
+    </header>
+
+    <section class="card">
+      <label class="field">
+        <span>本机 AgentDock MCP 地址</span>
+        <input id="mcpUrl" type="text" placeholder="http://127.0.0.1:8765/mcp" />
+      </label>
+
+      <label class="field">
+        <span>Bearer Token（从 AgentDock Windows 控制面板复制）</span>
+        <div class="secret-row">
+          <input id="token" type="password" placeholder="粘贴 AgentDock Bearer Token" />
+          <button type="button" id="toggleTokenBtn" class="btn-ghost">显示</button>
+        </div>
+      </label>
+
+      <div class="row-2">
+        <label class="field">
+          <span>工具集合预设</span>
+          <select id="preset">
+            <option value="core+browser">核心 + 浏览器（推荐）</option>
+            <option value="core">仅核心文件与命令</option>
+            <option value="all">全部 AgentDock 工具</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>自动循环步数上限</span>
+          <input id="maxAutoSteps" type="number" min="1" max="50" value="10" />
+        </label>
+      </div>
+
+      <div class="toggles">
+        <label class="checkbox">
+          <input id="autoRun" type="checkbox" />
+          <span>自动执行模型发起的本机工具调用（Auto-Run）</span>
+        </label>
+        <label class="checkbox">
+          <input id="autoSubmit" type="checkbox" checked />
+          <span>工具回传结果后自动点击发送</span>
+        </label>
+      </div>
+
+      <div class="actions">
+        <button type="button" id="saveAndTestBtn" class="btn-primary">保存并测试连接</button>
+      </div>
+      <div id="statusMsg" class="status-msg"></div>
+    </section>
+
+    <section class="card">
+      <h2>一键导出（用于 Google AI Studio &amp; Gemini 网页版）</h2>
+      <div class="actions-col">
+        <button type="button" id="copyAiStudioBtn" class="btn-secondary">🧩 复制 AI Studio Function Calling JSON</button>
+        <button type="button" id="copyPromptBtn" class="btn-secondary">📋 复制通用本机控制 System Prompt</button>
+      </div>
+      <p class="hint">
+        打开 <code>aistudio.google.com</code> 或 <code>gemini.google.com</code> 后，右下角会自动出现悬浮控制面板，可直接一键注入提示词、自检本机并执行工具。
+      </p>
+    </section>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

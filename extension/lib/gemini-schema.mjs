@@ -1,0 +1,268 @@
+/**
+ * Schema normalization & protocol helpers for Google AI Studio Function Calling
+ * and Gemini Web MCP compatibility. Zero external dependencies; runs in both
+ * Node.js and Chrome Manifest V3 Service Workers / Content Scripts.
+ */
+
+export const CORE_TOOL_NAMES = new Set([
+  'agentdock_context',
+  'workspace_context',
+  'list_dir',
+  'read_file',
+  'search_text',
+  'file_edit',
+  'exec_command',
+  'session_observe',
+  'session_act',
+  'view_image',
+  'skill_manage',
+  'task_create',
+  'task_manage',
+]);
+
+export const BROWSER_TOOL_NAMES = new Set([
+  'browser_session',
+  'browser_act',
+  'browser_snapshot',
+]);
+
+const ALLOWED_TYPES = new Set(['string', 'number', 'integer', 'boolean', 'array', 'object']);
+
+function cleanText(value, maxLen = 512) {
+  if (typeof value !== 'string') return '';
+  const trimmed = value.trim();
+  return trimmed.length > maxLen ? `${trimmed.slice(0, maxLen - 3)}...` : trimmed;
+}
+
+function resolveSimpleUnion(variants) {
+  if (!Array.isArray(variants) || variants.length === 0) return null;
+  const nonNull = variants.filter(
+    v => v && typeof v === 'object' && v.type !== 'null'
+  );
+  return nonNull[0] || null;
+}
+
+/**
+ * Recursively converts an arbitrary JSON Schema (MCP inputSchema) into the
+ * strict OpenAPI 3.0 subset accepted by Google AI Studio & Gemini Function Calling.
+ *
+ * Key Gemini/AI Studio constraints handled:
+ * - Strips unsupported keywords ($schema, additionalProperties, default, const, propertyNames, etc.)
+ * - Unwraps nullable anyOf/oneOf and array-typed ["string", "null"]
+ * - Ensures array schemas always specify `items`
+ * - Drops empty `properties: {}` on object schemas (Gemini rejects empty OBJECT properties)
+ * - Keeps `required` strictly aligned with surviving `properties`
+ */
+export function sanitizeSchemaForGemini(raw, depth = 0) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || depth > 8) {
+    return { type: 'string' };
+  }
+
+  let node = raw;
+  if (Array.isArray(node.anyOf) || Array.isArray(node.oneOf)) {
+    const picked = resolveSimpleUnion(node.anyOf || node.oneOf);
+    if (picked) {
+      node = { description: node.description, ...picked };
+    }
+  }
+
+  let type = node.type;
+  if (Array.isArray(type)) {
+    type = type.find(t => t !== 'null' && ALLOWED_TYPES.has(t)) || 'string';
+  }
+  if (!type) {
+    if (node.properties && typeof node.properties === 'object') type = 'object';
+    else if (node.items) type = 'array';
+    else type = 'string';
+  }
+  if (!ALLOWED_TYPES.has(type)) {
+    type = 'string';
+  }
+
+  const out = { type };
+  const desc = cleanText(node.description, 400);
+  if (desc) out.description = desc;
+
+  if (type === 'string' && Array.isArray(node.enum) && node.enum.length > 0) {
+    const vals = [...new Set(node.enum.map(v => String(v)).filter(Boolean))].slice(0, 64);
+    if (vals.length > 0) out.enum = vals;
+  }
+
+  if (type === 'array') {
+    out.items = node.items
+      ? sanitizeSchemaForGemini(node.items, depth + 1)
+      : { type: 'string' };
+  }
+
+  if (type === 'object') {
+    const rawProps = node.properties;
+    const cleanProps = {};
+    if (rawProps && typeof rawProps === 'object' && !Array.isArray(rawProps)) {
+      for (const [key, propDef] of Object.entries(rawProps)) {
+        if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+        const sanitizedProp = sanitizeSchemaForGemini(propDef, depth + 1);
+        // Gemini rejects nested object types with empty properties; downgrade to string JSON hint.
+        if (sanitizedProp.type === 'object' && !sanitizedProp.properties) {
+          cleanProps[key] = {
+            type: 'string',
+            description: cleanText(
+              `${sanitizedProp.description || key} (JSON object string)`.trim(),
+              400
+            ),
+          };
+        } else {
+          cleanProps[key] = sanitizedProp;
+        }
+      }
+    }
+    const propKeys = Object.keys(cleanProps);
+    if (propKeys.length > 0) {
+      out.properties = cleanProps;
+      if (Array.isArray(node.required)) {
+        const req = [...new Set(node.required.filter(k => typeof k === 'string' && Object.hasOwn(cleanProps, k)))];
+        if (req.length > 0) out.required = req;
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Filters MCP tools by preset: 'core', 'core+browser', or 'all'.
+ */
+export function filterToolsByPreset(tools, preset = 'core+browser') {
+  if (!Array.isArray(tools)) return [];
+  if (preset === 'all') return tools;
+  return tools.filter(t => {
+    const name = t?.name || '';
+    if (CORE_TOOL_NAMES.has(name)) return true;
+    if (preset === 'core+browser' && BROWSER_TOOL_NAMES.has(name)) return true;
+    return false;
+  });
+}
+
+/**
+ * Converts MCP tools/list items into Google AI Studio Function Calling JSON declarations.
+ * Paste directly into Google AI Studio -> Function calling -> Edit.
+ */
+export function mcpToolsToAiStudioDeclarations(tools, { preset = 'core+browser', maxTools = 32 } = {}) {
+  const selected = filterToolsByPreset(tools, preset).slice(0, maxTools);
+  return selected.map(tool => {
+    const decl = {
+      name: String(tool.name || '').replace(/[^A-Za-z0-9_.-]/g, '_').slice(0, 64),
+      description: cleanText(tool.description || tool.title || tool.name, 512) || tool.name,
+    };
+    const params = sanitizeSchemaForGemini(tool.inputSchema || { type: 'object' });
+    // Omit `parameters` entirely when the tool takes no properties (Gemini rejects empty object properties).
+    if (params.type === 'object' && params.properties && Object.keys(params.properties).length > 0) {
+      decl.parameters = params;
+    }
+    return decl;
+  });
+}
+
+/**
+ * Sanitizes an MCP tools/list payload in place for strict remote MCP clients (e.g. Gemini Web).
+ */
+export function sanitizeMcpToolsList(tools) {
+  if (!Array.isArray(tools)) return [];
+  return tools.map(tool => {
+    const sanitized = sanitizeSchemaForGemini(tool.inputSchema || { type: 'object' });
+    const inputSchema =
+      sanitized.type === 'object'
+        ? { type: 'object', properties: sanitized.properties || {}, ...(sanitized.required ? { required: sanitized.required } : {}) }
+        : { type: 'object', properties: {} };
+    return {
+      ...tool,
+      description: cleanText(tool.description || tool.title || tool.name, 1024),
+      inputSchema,
+    };
+  });
+}
+
+/**
+ * Generates a compact, reliable tool-calling system instruction for AI Studio / Gemini Web
+ * Universal Bridge mode (no Docker, direct Windows host control via AgentDock).
+ */
+export function buildUniversalSystemPrompt(tools, { preset = 'core+browser' } = {}) {
+  const selected = filterToolsByPreset(tools, preset);
+  const catalog = selected
+    .map(tool => {
+      const params = sanitizeSchemaForGemini(tool.inputSchema || {});
+      const props = params.properties || {};
+      const req = new Set(params.required || []);
+      const argSig = Object.entries(props)
+        .map(([k, v]) => `${k}${req.has(k) ? '*' : ''}:${v.type}`)
+        .join(', ');
+      const desc = cleanText(tool.description || tool.title || '', 160);
+      return `- \`${tool.name}(${argSig})\`: ${desc}`;
+    })
+    .join('\n');
+
+  return [
+    '你现在已通过本机 AgentDock Universal Bridge 直接连接用户的 Windows 电脑（原生宿主机，非容器隔离）。',
+    '当你需要查看目录、读写文件、执行本机命令、操作 Git、控制浏览器或调用 Skill 时，请输出以下严格格式的代码块，本机桥接扩展会自动执行并把真实结果通过 `<agentdock_result>` 回传给你：',
+    '',
+    '```agentdock-tool',
+    '{"tool": "工具名", "arguments": {"参数名": "参数值"}}',
+    '```',
+    '',
+    '规则：',
+    '1. 每次回复末尾最多输出一个 `agentdock-tool` 代码块（如需连续调用多个工具，可在同一个块内输出 JSON 数组 `[{"tool":...}, ...]`）。',
+    '2. 输出工具调用块后立即停止，等待 `<agentdock_result>` 真实返回结果，严禁编造执行结果。',
+    '3. 不需要调用工具时直接正常回复用户。',
+    '',
+    '当前可用本机工具（带 * 为必填参数）：',
+    catalog || '- (尚未拉取工具列表，请先调用 agentdock_context)',
+  ].join('\n');
+}
+
+/**
+ * Simple non-cryptographic FNV-1a hash for deduplicating executed tool blocks.
+ */
+export function stableBlockHash(str) {
+  let hash = 2166136261;
+  for (let i = 0; i < str.length; i++) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0');
+}
+
+/**
+ * Extracts structured tool calls from fenced ```agentdock-tool ... ``` blocks in assistant text.
+ */
+export function extractToolCallsFromText(text) {
+  if (typeof text !== 'string' || !text.includes('agentdock-tool')) return [];
+  const regex = /```agentdock-tool\s*\r?\n([\s\S]*?)```/g;
+  const blocks = [];
+  let match;
+  while ((match = regex.exec(text)) !== null) {
+    const rawBody = match[1].trim();
+    if (!rawBody) continue;
+    try {
+      const parsed = JSON.parse(rawBody);
+      const list = Array.isArray(parsed) ? parsed : [parsed];
+      const calls = list
+        .filter(item => item && typeof item === 'object' && typeof item.tool === 'string' && item.tool.trim())
+        .map(item => ({
+          tool: item.tool.trim(),
+          arguments:
+            item.arguments && typeof item.arguments === 'object' && !Array.isArray(item.arguments)
+              ? item.arguments
+              : {},
+        }));
+      if (calls.length > 0) {
+        blocks.push({
+          hash: stableBlockHash(rawBody),
+          raw: rawBody,
+          calls,
+        });
+      }
+    } catch {
+      // Ignore incomplete/streaming or malformed JSON blocks.
+    }
+  }
+  return blocks;
+}

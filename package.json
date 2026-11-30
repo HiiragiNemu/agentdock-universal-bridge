@@ -1,0 +1,14 @@
+{
+  "name": "agentdock-universal-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Non-isolated universal local host control bridge for ChatGPT, Gemini Web, and Google AI Studio powered by native AgentDock.",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "bridge": "node gateway/local-bridge.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}

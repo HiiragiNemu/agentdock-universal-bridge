@@ -1,0 +1,232 @@
+import { AgentDockMcpClient, formatMcpCallResult } from './lib/mcp-client.mjs';
+import {
+  buildUniversalSystemPrompt,
+  filterToolsByPreset,
+  mcpToolsToAiStudioDeclarations,
+} from './lib/gemini-schema.mjs';
+
+const DEFAULT_CONFIG = {
+  mcpUrl: 'http://127.0.0.1:8765/mcp',
+  token: '',
+  preset: 'core+browser',
+  autoRun: false,
+  autoSubmit: true,
+  maxAutoSteps: 10,
+  maxOutputChars: 16000,
+};
+
+let client = null;
+let clientKey = '';
+let cachedHealth = null;
+let cachedTools = [];
+let executionHistory = [];
+
+async function loadConfig() {
+  const stored = await chrome.storage.local.get(Object.keys(DEFAULT_CONFIG));
+  return { ...DEFAULT_CONFIG, ...stored };
+}
+
+function getClient(cfg) {
+  const key = `${cfg.mcpUrl}::${cfg.token}`;
+  if (!client || clientKey !== key) {
+    client = new AgentDockMcpClient({ url: cfg.mcpUrl, token: cfg.token });
+    clientKey = key;
+  }
+  return client;
+}
+
+function sanitizeConfigForContent(cfg) {
+  return {
+    mcpUrl: cfg.mcpUrl,
+    hasToken: Boolean(cfg.token && cfg.token.trim()),
+    preset: cfg.preset,
+    autoRun: Boolean(cfg.autoRun),
+    autoSubmit: Boolean(cfg.autoSubmit),
+    maxAutoSteps: Number(cfg.maxAutoSteps) || 10,
+    maxOutputChars: Number(cfg.maxOutputChars) || 16000,
+  };
+}
+
+function pushHistory(entry) {
+  executionHistory.unshift({
+    id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+    time: new Date().toISOString(),
+    ...entry,
+  });
+  if (executionHistory.length > 30) {
+    executionHistory = executionHistory.slice(0, 30);
+  }
+}
+
+async function pingAndList(cfg) {
+  const mcp = getClient(cfg);
+  const health = await mcp.healthz();
+  cachedHealth = health;
+
+  let tools = [];
+  let toolsError = null;
+  if (cfg.token && cfg.token.trim()) {
+    try {
+      tools = await mcp.listTools();
+      cachedTools = tools;
+    } catch (err) {
+      toolsError = err.message || String(err);
+    }
+  } else {
+    toolsError = '未填写 Bearer Token（请在扩展弹窗中粘贴 AgentDock 控制面板的 Bearer Token）';
+  }
+  return {
+    ok: true,
+    health,
+    toolCount: tools.length,
+    selectedToolCount: filterToolsByPreset(tools, cfg.preset).length,
+    toolsError,
+    tools: tools.map(t => ({ name: t.name, title: t.title || '', description: (t.description || '').slice(0, 140) })),
+  };
+}
+
+async function ensureTools(cfg) {
+  if (cachedTools.length === 0) {
+    await pingAndList(cfg);
+  }
+  return cachedTools;
+}
+
+function isExtensionPage(sender) {
+  return Boolean(sender?.url && sender.url.startsWith(`chrome-extension://${chrome.runtime.id}/`));
+}
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  (async () => {
+    const type = message?.type;
+    const cfg = await loadConfig();
+
+    if (type === 'GET_POPUP_CONFIG') {
+      if (!isExtensionPage(sender)) throw new Error('Forbidden');
+      return {
+        ok: true,
+        config: cfg,
+        health: cachedHealth,
+        toolCount: cachedTools.length,
+        history: executionHistory,
+      };
+    }
+
+    if (type === 'SAVE_CONFIG') {
+      if (!isExtensionPage(sender)) throw new Error('Forbidden');
+      const next = {
+        mcpUrl: String(message.config?.mcpUrl || DEFAULT_CONFIG.mcpUrl).trim(),
+        token: String(message.config?.token ?? cfg.token).trim(),
+        preset: ['core', 'core+browser', 'all'].includes(message.config?.preset)
+          ? message.config.preset
+          : DEFAULT_CONFIG.preset,
+        autoRun: Boolean(message.config?.autoRun),
+        autoSubmit: message.config?.autoSubmit !== false,
+        maxAutoSteps: Math.max(1, Math.min(50, Number(message.config?.maxAutoSteps) || 10)),
+        maxOutputChars: Math.max(2000, Math.min(64000, Number(message.config?.maxOutputChars) || 16000)),
+      };
+      // Validate loopback-only target for safety
+      const parsedUrl = new URL(next.mcpUrl);
+      if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsedUrl.hostname)) {
+        throw new Error('为了安全，浏览器扩展仅允许直连本机回环地址（127.0.0.1 / localhost）的 AgentDock。');
+      }
+      await chrome.storage.local.set(next);
+      client = null;
+      cachedTools = [];
+      return { ok: true, config: next };
+    }
+
+    if (type === 'SET_AUTO_RUN') {
+      const autoRun = Boolean(message.autoRun);
+      await chrome.storage.local.set({ autoRun });
+      return { ok: true, autoRun };
+    }
+
+    if (type === 'GET_CONTENT_STATE') {
+      return {
+        ok: true,
+        config: sanitizeConfigForContent(cfg),
+        health: cachedHealth,
+        toolCount: cachedTools.length,
+        selectedToolCount: filterToolsByPreset(cachedTools, cfg.preset).length,
+        history: executionHistory.slice(0, 15),
+      };
+    }
+
+    if (type === 'PING_AND_LIST') {
+      return await pingAndList(cfg);
+    }
+
+    if (type === 'GET_AI_STUDIO_JSON') {
+      const tools = await ensureTools(cfg);
+      if (tools.length === 0) {
+        throw new Error('未能获取到 AgentDock 工具列表，请先在扩展图标中填写 Bearer Token 并测试连接。');
+      }
+      const declarations = mcpToolsToAiStudioDeclarations(tools, { preset: cfg.preset });
+      return {
+        ok: true,
+        count: declarations.length,
+        json: JSON.stringify(declarations, null, 2),
+      };
+    }
+
+    if (type === 'GET_SYSTEM_PROMPT') {
+      const tools = await ensureTools(cfg);
+      const prompt = buildUniversalSystemPrompt(tools, { preset: cfg.preset });
+      return {
+        ok: true,
+        toolCount: filterToolsByPreset(tools, cfg.preset).length,
+        prompt,
+      };
+    }
+
+    if (type === 'CALL_TOOL') {
+      const toolName = String(message.tool || '').trim();
+      const args = message.arguments && typeof message.arguments === 'object' ? message.arguments : {};
+      if (!toolName) throw new Error('Missing tool name');
+      if (!cfg.token || !cfg.token.trim()) {
+        throw new Error('尚未配置 AgentDock Bearer Token，请点击右上角扩展图标填入 Token。');
+      }
+      const started = Date.now();
+      try {
+        const mcp = getClient(cfg);
+        const rawResult = await mcp.callTool(toolName, args);
+        const formatted = formatMcpCallResult(rawResult, cfg.maxOutputChars);
+        const elapsedMs = Date.now() - started;
+        pushHistory({
+          tool: toolName,
+          ok: !rawResult?.isError,
+          elapsedMs,
+          preview: formatted.slice(0, 220),
+        });
+        return {
+          ok: true,
+          tool: toolName,
+          isError: Boolean(rawResult?.isError),
+          elapsedMs,
+          text: formatted,
+          raw: rawResult,
+        };
+      } catch (err) {
+        const elapsedMs = Date.now() - started;
+        pushHistory({
+          tool: toolName,
+          ok: false,
+          elapsedMs,
+          preview: err.message || String(err),
+        });
+        throw err;
+      }
+    }
+
+    if (type === 'CLEAR_HISTORY') {
+      executionHistory = [];
+      return { ok: true };
+    }
+
+    throw new Error(`Unknown message type: ${type}`);
+  })()
+    .then(sendResponse)
+    .catch(err => sendResponse({ ok: false, error: err?.message || String(err) }));
+  return true;
+});

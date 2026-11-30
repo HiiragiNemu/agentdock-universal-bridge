@@ -1,0 +1,103 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import {
+  AgentDockMcpClient,
+  formatMcpCallResult,
+  parseMcpResponseBody,
+} from '../extension/lib/mcp-client.mjs';
+
+test('parseMcpResponseBody handles both JSON and SSE streams', () => {
+  const jsonObj = parseMcpResponseBody('{"jsonrpc":"2.0","id":1,"result":{"ok":true}}', 'application/json');
+  assert.equal(jsonObj.result.ok, true);
+
+  const sseText = 'event: message\ndata: {"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"list_dir"}]}}\n\n';
+  const sseObj = parseMcpResponseBody(sseText, 'text/event-stream');
+  assert.equal(sseObj.result.tools[0].name, 'list_dir');
+});
+
+test('AgentDockMcpClient completes Streamable HTTP lifecycle and recovers expired sessions', async t => {
+  let sessionCounter = 0;
+  let activeSession = null;
+  let forceExpireOnce = true;
+
+  const server = http.createServer(async (req, res) => {
+    if (req.url === '/healthz') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, version: '1.2.0' }));
+      return;
+    }
+    if (req.url === '/mcp' && req.method === 'POST') {
+      if (req.headers.authorization !== 'Bearer test-secret') {
+        res.writeHead(401);
+        res.end('unauthorized');
+        return;
+      }
+      const chunks = [];
+      for await (const c of req) chunks.push(c);
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+
+      if (body.method === 'initialize') {
+        activeSession = `sess-${++sessionCounter}`;
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Mcp-Session-Id': activeSession,
+        });
+        res.end(`event: message\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26', serverInfo: { name: 'mock-agentdock' } } })}\n\n`);
+        return;
+      }
+      if (body.method === 'notifications/initialized') {
+        res.writeHead(202);
+        res.end();
+        return;
+      }
+      if (body.method === 'tools/list') {
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': activeSession });
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { tools: [{ name: 'exec_command', description: 'Run cmd', inputSchema: { type: 'object', properties: { command: { type: 'string' } } } }] },
+        }));
+        return;
+      }
+      if (body.method === 'tools/call') {
+        if (forceExpireOnce) {
+          forceExpireOnce = false;
+          res.writeHead(404);
+          res.end('session expired');
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': activeSession });
+        res.end(JSON.stringify({
+          jsonrpc: '2.0',
+          id: body.id,
+          result: { content: [{ type: 'text', text: `ran: ${body.params.arguments.command}` }] },
+        }));
+        return;
+      }
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const { port } = server.address();
+
+  const client = new AgentDockMcpClient({
+    url: `http://127.0.0.1:${port}/mcp`,
+    token: 'test-secret',
+  });
+
+  const health = await client.healthz();
+  assert.equal(health.version, '1.2.0');
+
+  const tools = await client.listTools();
+  assert.equal(tools.length, 1);
+  assert.equal(tools[0].name, 'exec_command');
+
+  // First call triggers simulated 404 session expiry -> client auto-reinitializes and succeeds
+  const callRes = await client.callTool('exec_command', { command: 'whoami' });
+  assert.equal(formatMcpCallResult(callRes), 'ran: whoami');
+  assert.equal(sessionCounter, 2);
+});

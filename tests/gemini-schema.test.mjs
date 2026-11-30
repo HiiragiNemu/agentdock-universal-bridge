@@ -1,0 +1,125 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  sanitizeSchemaForGemini,
+  mcpToolsToAiStudioDeclarations,
+  sanitizeMcpToolsList,
+  buildUniversalSystemPrompt,
+  extractToolCallsFromText,
+} from '../extension/lib/gemini-schema.mjs';
+
+test('sanitizeSchemaForGemini strips unsupported keywords and empty nested objects', () => {
+  const input = {
+    $schema: 'https://json-schema.org/draft/2020-12/schema',
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      path: { type: ['string', 'null'], description: 'Target file path', default: '.' },
+      tags: { type: 'array', description: 'Filter tags' },
+      mode: { anyOf: [{ type: 'string', enum: ['read', 'write'] }, { type: 'null' }] },
+      meta: { type: 'object', properties: {}, description: 'Arbitrary metadata' },
+    },
+    required: ['path', 'nonexistent_key'],
+  };
+
+  const out = sanitizeSchemaForGemini(input);
+  assert.equal(out.type, 'object');
+  assert.equal('$schema' in out, false);
+  assert.equal('additionalProperties' in out, false);
+  assert.equal(out.properties.path.type, 'string');
+  assert.equal('default' in out.properties.path, false);
+  assert.deepEqual(out.properties.tags.items, { type: 'string' });
+  assert.deepEqual(out.properties.mode.enum, ['read', 'write']);
+  // Empty nested object downgraded to string hint for Gemini compatibility
+  assert.equal(out.properties.meta.type, 'string');
+  assert.deepEqual(out.required, ['path']);
+});
+
+test('mcpToolsToAiStudioDeclarations omits parameters for zero-arg tools', () => {
+  const tools = [
+    {
+      name: 'agentdock_context',
+      description: 'Return current host environment context.',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    },
+    {
+      name: 'exec_command',
+      description: 'Execute a shell command.',
+      inputSchema: {
+        type: 'object',
+        properties: { command: { type: 'string', description: 'Shell command' } },
+        required: ['command'],
+      },
+    },
+    {
+      name: 'recall_maintain',
+      description: 'Memory maintenance.',
+      inputSchema: { type: 'object', properties: {} },
+    },
+  ];
+
+  const decls = mcpToolsToAiStudioDeclarations(tools, { preset: 'core' });
+  assert.equal(decls.length, 2);
+  assert.equal(decls[0].name, 'agentdock_context');
+  assert.equal('parameters' in decls[0], false);
+  assert.equal(decls[1].name, 'exec_command');
+  assert.equal(decls[1].parameters.type, 'object');
+  assert.deepEqual(decls[1].parameters.required, ['command']);
+});
+
+test('sanitizeMcpToolsList preserves valid MCP structure while cleaning schemas', () => {
+  const tools = [
+    {
+      name: 'read_file',
+      description: 'Read UTF-8 text slice.',
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { path: { type: 'string' } },
+        required: ['path'],
+      },
+    },
+  ];
+  const out = sanitizeMcpToolsList(tools);
+  assert.equal(out.length, 1);
+  assert.equal('additionalProperties' in out[0].inputSchema, false);
+  assert.equal(out[0].inputSchema.properties.path.type, 'string');
+});
+
+test('extractToolCallsFromText parses single and array agentdock-tool blocks', () => {
+  const reply = [
+    '我来检查一下你的目录：',
+    '```agentdock-tool',
+    '{"tool": "list_dir", "arguments": {"path": "C:\\\\Users\\\\demo"}}',
+    '```',
+    '再来一次批量：',
+    '```agentdock-tool',
+    '[{"tool": "agentdock_context", "arguments": {}}, {"tool": "exec_command", "arguments": {"command": "git status"}}]',
+    '```',
+  ].join('\n');
+
+  const blocks = extractToolCallsFromText(reply);
+  assert.equal(blocks.length, 2);
+  assert.equal(blocks[0].calls[0].tool, 'list_dir');
+  assert.equal(blocks[1].calls.length, 2);
+  assert.equal(blocks[1].calls[1].arguments.command, 'git status');
+});
+
+test('buildUniversalSystemPrompt renders concise tool signatures', () => {
+  const prompt = buildUniversalSystemPrompt(
+    [
+      {
+        name: 'exec_command',
+        description: 'Run command on Windows host',
+        inputSchema: {
+          type: 'object',
+          properties: { command: { type: 'string' }, cwd: { type: 'string' } },
+          required: ['command'],
+        },
+      },
+    ],
+    { preset: 'core' }
+  );
+  assert.match(prompt, /exec_command\(command\*:string, cwd:string\)/);
+  assert.match(prompt, /```agentdock-tool/);
+});
