@@ -1,6 +1,7 @@
 import { AgentDockMcpClient, formatMcpCallResult } from './lib/mcp-client.mjs';
 import {
   buildUniversalSystemPrompt,
+  coerceArgumentsForMcp,
   filterToolsByPreset,
   mcpToolsToAiStudioDeclarations,
 } from './lib/gemini-schema.mjs';
@@ -8,7 +9,7 @@ import {
 const DEFAULT_CONFIG = {
   mcpUrl: 'http://127.0.0.1:8765/mcp',
   token: '',
-  preset: 'core+browser',
+  preset: 'all',
   autoRun: false,
   autoSubmit: true,
   maxAutoSteps: 10,
@@ -190,7 +191,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const started = Date.now();
       try {
         const mcp = getClient(cfg);
-        const rawResult = await mcp.callTool(toolName, args);
+        const toolSpec = cachedTools.find(t => t.name === toolName);
+        const finalArgs = toolSpec ? coerceArgumentsForMcp(args, toolSpec.inputSchema) : args;
+        const rawResult = await mcp.callTool(toolName, finalArgs);
         const formatted = formatMcpCallResult(rawResult, cfg.maxOutputChars);
         const elapsedMs = Date.now() - started;
         pushHistory({

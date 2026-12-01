@@ -77,10 +77,13 @@ export function formatMcpCallResult(result, maxChars = 16000) {
 }
 
 export class AgentDockMcpClient {
-  constructor({ url = 'http://127.0.0.1:8765/mcp', token = '', fetchImpl = globalThis.fetch } = {}) {
+  constructor({ url = 'http://127.0.0.1:8765/mcp', token = '', fetchImpl = null } = {}) {
     this.url = url;
     this.token = token;
-    this.fetch = fetchImpl;
+    // Never invoke bare globalThis.fetch as a method on `this` (throws Illegal invocation in Chrome WorkerGlobalScope).
+    this.fetch = fetchImpl
+      ? (...args) => fetchImpl(...args)
+      : (...args) => globalThis.fetch(...args);
     this.sessionId = null;
     this.nextId = 1;
     this.initialized = false;

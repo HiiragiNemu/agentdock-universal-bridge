@@ -42,17 +42,25 @@
     return res;
   }
 
+  function isVisible(el) {
+    if (!el || !el.isConnected) return false;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+    const rect = el.getBoundingClientRect();
+    return rect.width > 0 && rect.height > 0;
+  }
+
   function isModelStreaming() {
     if (SITE === 'aistudio') {
       const stopBtn = document.querySelector(
         'button[aria-label*="Stop" i], button[aria-label*="停止" i], ms-run-button button.stoppable'
       );
-      return Boolean(stopBtn && stopBtn.offsetParent !== null && !stopBtn.disabled);
+      return Boolean(stopBtn && isVisible(stopBtn) && !stopBtn.disabled);
     }
     const stopBtn = document.querySelector(
       'button[aria-label*="Stop" i], button[aria-label*="停止" i], .stop-icon'
     );
-    return Boolean(stopBtn && stopBtn.offsetParent !== null);
+    return Boolean(stopBtn && isVisible(stopBtn));
   }
 
   function findPromptInput() {
@@ -68,7 +76,7 @@
       ];
       for (const sel of selectors) {
         const list = [...document.querySelectorAll(sel)].filter(
-          el => el.offsetParent !== null && !el.disabled && !el.closest('#agentdock-bridge-host')
+          el => isVisible(el) && !el.disabled && !el.closest('#agentdock-bridge-host')
         );
         if (list.length > 0) return list[list.length - 1];
       }
@@ -82,8 +90,10 @@
       'textarea',
     ];
     for (const sel of geminiSelectors) {
-      const el = document.querySelector(sel);
-      if (el && el.offsetParent !== null) return el;
+      const list = [...document.querySelectorAll(sel)].filter(
+        el => isVisible(el) && !el.disabled && !el.closest('#agentdock-bridge-host')
+      );
+      if (list.length > 0) return list[list.length - 1];
     }
     return null;
   }
@@ -107,7 +117,7 @@
         range.selectNodeContents(el);
         selection.removeAllRanges();
         selection.addRange(range);
-        if (!document.execCommand('insertText', false, text)) {
+        if (!document.execCommand('insertText', false, text) || !(el.textContent || '').includes(text.slice(0, 24))) {
           el.textContent = text;
         }
       } catch {
@@ -129,7 +139,7 @@
       ];
       for (const sel of selectors) {
         const btn = document.querySelector(sel);
-        if (btn && btn.offsetParent !== null) {
+        if (btn && isVisible(btn)) {
           btn.click();
           return true;
         }
@@ -151,7 +161,7 @@
     ];
     for (const sel of geminiSend) {
       const btn = document.querySelector(sel);
-      if (btn && btn.offsetParent !== null) {
+      if (btn && isVisible(btn)) {
         btn.click();
         return true;
       }

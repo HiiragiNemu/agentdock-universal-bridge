@@ -43,7 +43,7 @@ async function init() {
     const c = res.config;
     $('mcpUrl').value = c.mcpUrl || 'http://127.0.0.1:8765/mcp';
     $('token').value = c.token || '';
-    $('preset').value = c.preset || 'core+browser';
+    $('preset').value = c.preset || 'all';
     $('maxAutoSteps').value = c.maxAutoSteps || 10;
     $('autoRun').checked = Boolean(c.autoRun);
     $('autoSubmit').checked = c.autoSubmit !== false;

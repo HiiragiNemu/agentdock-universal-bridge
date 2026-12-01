@@ -5,6 +5,7 @@ import {
   mcpToolsToAiStudioDeclarations,
   sanitizeMcpToolsList,
   buildUniversalSystemPrompt,
+  coerceArgumentsForMcp,
   extractToolCallsFromText,
 } from '../extension/lib/gemini-schema.mjs';
 
@@ -122,4 +123,17 @@ test('buildUniversalSystemPrompt renders concise tool signatures', () => {
   );
   assert.match(prompt, /exec_command\(command\*:string, cwd:string\)/);
   assert.match(prompt, /```agentdock-tool/);
+});
+
+test('coerceArgumentsForMcp parses stringified JSON objects for object-typed MCP properties', () => {
+  const schema = {
+    type: 'object',
+    properties: {
+      cmd: { type: 'string' },
+      env: { type: 'object', additionalProperties: { type: 'string' } },
+    },
+  };
+  const out = coerceArgumentsForMcp({ cmd: 'echo hi', env: '{"FOO":"bar"}' }, schema);
+  assert.equal(out.cmd, 'echo hi');
+  assert.deepEqual(out.env, { FOO: 'bar' });
 });

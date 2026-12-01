@@ -101,3 +101,15 @@ test('AgentDockMcpClient completes Streamable HTTP lifecycle and recovers expire
   assert.equal(formatMcpCallResult(callRes), 'ran: whoami');
   assert.equal(sessionCounter, 2);
 });
+
+test('AgentDockMcpClient does not bind `this` to client when calling fetch (Chrome WorkerGlobalScope safety)', async () => {
+  const strictFetch = function (...args) {
+    if (this !== undefined && this !== globalThis) {
+      throw new TypeError("Failed to execute 'fetch' on 'WorkerGlobalScope': Illegal invocation");
+    }
+    return Promise.resolve(new Response(JSON.stringify({ ok: true, version: '1.2.0' }), { status: 200 }));
+  };
+  const client = new AgentDockMcpClient({ url: 'http://127.0.0.1:8765/mcp', fetchImpl: strictFetch });
+  const h = await client.healthz();
+  assert.equal(h.ok, true);
+});

@@ -219,6 +219,39 @@ export function buildUniversalSystemPrompt(tools, { preset = 'core+browser' } = 
 }
 
 /**
+ * Coerces stringified JSON object arguments back into plain objects when the
+ * original MCP tool schema expects `type: "object"` (needed because Gemini
+ * Function Calling rejects free-form object schemas with empty properties).
+ */
+export function coerceArgumentsForMcp(args, originalInputSchema) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) return {};
+  const props = originalInputSchema?.properties;
+  if (!props || typeof props !== 'object') return args;
+
+  const out = { ...args };
+  for (const [key, val] of Object.entries(out)) {
+    if (typeof val !== 'string') continue;
+    const def = props[key];
+    if (!def || typeof def !== 'object') continue;
+    const expectsObject = def.type === 'object' || (Array.isArray(def.type) && def.type.includes('object'));
+    if (expectsObject) {
+      const trimmed = val.trim();
+      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+        try {
+          const parsed = JSON.parse(trimmed);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            out[key] = parsed;
+          }
+        } catch {
+          // Leave untouched if not valid JSON object
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/**
  * Simple non-cryptographic FNV-1a hash for deduplicating executed tool blocks.
  */
 export function stableBlockHash(str) {
