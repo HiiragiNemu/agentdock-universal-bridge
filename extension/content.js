@@ -105,10 +105,18 @@
     if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
       const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
-      if (setter) setter.call(el, text);
-      else el.value = text;
-      el.dispatchEvent(new Event('input', { bubbles: true }));
-      el.dispatchEvent(new Event('change', { bubbles: true }));
+      let usedExec = false;
+      try {
+        el.select();
+        usedExec = document.execCommand('insertText', false, text) && el.value === text;
+      } catch {}
+      if (!usedExec) {
+        if (setter) setter.call(el, text);
+        else el.value = text;
+      }
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: text }));
+      el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+      el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, composed: true, key: ' ' }));
       return true;
     }
     if (el.isContentEditable) {
