@@ -172,7 +172,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'GET_SYSTEM_PROMPT') {
+      if (!cfg.token || !cfg.token.trim()) {
+        throw new Error('尚未配置 Bearer Token！请先点击浏览器右上角 AgentDock 扩展图标，粘贴 AgentDock 控制面板里的 Bearer Token 并点「保存并测试连接」。');
+      }
       const tools = await ensureTools(cfg);
+      if (tools.length === 0) {
+        throw new Error('当前拉取到 0 个工具，请确认本机 AgentDock 正在运行且 Bearer Token 正确。');
+      }
       const prompt = buildUniversalSystemPrompt(tools, { preset: cfg.preset });
       return {
         ok: true,

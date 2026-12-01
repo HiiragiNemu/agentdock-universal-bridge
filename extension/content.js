@@ -540,6 +540,15 @@
       )
       .join('');
 
+    const warnBanner = !state.hasToken
+      ? `<div class="pending-card" style="border-color:#d2992288;color:#f0c674;">
+           <strong>⚠️ 尚未配置 Bearer Token（当前 0 个工具）</strong>
+           <div style="font-size:11px;line-height:1.45;color:#e6edf3;">
+             请点击 Chrome 右上角 <strong>AgentDock 蓝绿圆环图标</strong> → 粘贴 AgentDock 控制面板中的 <strong>Bearer Token</strong> → 点击「保存并测试连接」。保存后此处会自动变绿！
+           </div>
+         </div>`
+      : '';
+
     rootEl.innerHTML = `
       <div class="panel">
         <div class="top">
@@ -554,6 +563,7 @@
         </div>
 
         <div class="status">${esc(state.statusText)}</div>
+        ${warnBanner}
 
         <div class="row">
           <label class="toggle">
@@ -655,6 +665,15 @@
       });
     });
   }
+
+  // Auto-refresh HUD status immediately when user saves Bearer Token in popup
+  try {
+    chrome.storage?.onChanged?.addListener((changes, area) => {
+      if (area === 'local' && (changes.token || changes.mcpUrl || changes.preset || changes.autoRun)) {
+        void pingHost();
+      }
+    });
+  } catch {}
 
   // Bootstrap: ignore pre-existing blocks in already-open chat history
   setTimeout(() => {
