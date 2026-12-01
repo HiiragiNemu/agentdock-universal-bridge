@@ -84,6 +84,7 @@
     }
 
     const geminiSelectors = [
+      'input-area-v2 rich-textarea .ql-editor[contenteditable="true"]',
       'rich-textarea .ql-editor[contenteditable="true"]',
       '.ql-editor[contenteditable="true"]',
       'div[role="textbox"][contenteditable="true"]',
@@ -214,11 +215,15 @@
   function scanForToolCalls(bootstrapOnly = false) {
     if (isModelStreaming()) return;
 
-    const codeNodes = document.querySelectorAll('pre code, code-block code, ms-code-block code');
+    const codeNodes = document.querySelectorAll(
+      'model-response code-block pre code[data-test-id="code-content"], pre code, code-block code, ms-code-block code'
+    );
     let added = 0;
 
     for (const codeEl of codeNodes) {
       if (isInsideUserTurn(codeEl)) continue;
+      // Skip AI Studio native function-call argument blocks here; handled below as native function-call cards.
+      if (codeEl.closest('ms-function-call-chunk')) continue;
       const pre = codeEl.closest('pre, code-block, ms-code-block') || codeEl;
       const langHint = `${codeEl.className || ''} ${pre.className || ''} ${pre.getAttribute('language') || ''}`.toLowerCase();
       const headerText = (pre.parentElement?.querySelector('.code-block-decoration, .header, header, .language')?.textContent || '').toLowerCase();
@@ -244,28 +249,38 @@
       }
     }
 
-    // Also detect AI Studio native Function Call cards waiting for a response
+    // Detect AI Studio native Function Call cards waiting for a response (verified live DOM selectors)
     if (SITE === 'aistudio') {
-      const fnContainers = document.querySelectorAll(
-        'ms-function-call-chunk, [class*="function-call" i]'
-      );
+      const fnContainers = document.querySelectorAll('ms-function-call-chunk');
       for (const box of fnContainers) {
         if (isInsideUserTurn(box)) continue;
-        const responseInput = box.querySelector('textarea, input[type="text"], [contenteditable="true"]');
-        if (!responseInput) continue;
+        const responseInput = box.querySelector(
+          'form.input-form input[aria-label*="function response" i], form.input-form input[placeholder*="function response" i], form.input-form input[type="text"], form.input-form textarea'
+        );
+        if (!responseInput || !isVisible(responseInput)) continue;
         const currentVal = (responseInput.value ?? responseInput.textContent ?? '').trim();
         if (currentVal && currentVal !== '{}' && currentVal !== '{\n}') continue;
 
-        const text = box.textContent || '';
-        const nameMatch = text.match(/([a-z][a-z0-9_]{2,60})\s*\(/i);
-        const jsonMatch = text.match(/\{[\s\S]*\}/);
-        if (!nameMatch) continue;
-        let args = {};
-        if (jsonMatch) {
-          try { args = JSON.parse(jsonMatch[0]); } catch {}
+        const titleEl = box.querySelector('mat-panel-title .title-text, .mat-expansion-panel-header-title .title-text, .title-text');
+        let toolName = (titleEl?.textContent || '').trim();
+        if (!toolName) {
+          const text = box.textContent || '';
+          const nameMatch = text.match(/([a-z][a-z0-9_]{2,60})\s*\(/i);
+          if (nameMatch) toolName = nameMatch[1];
         }
-        const toolName = nameMatch[1];
-        const hash = `fncall-${stableHash(toolName + JSON.stringify(args))}`;
+        if (!toolName || PLACEHOLDER_TOOLS.has(toolName)) continue;
+
+        let args = {};
+        const argsCodeEl = box.querySelector('.mat-expansion-panel-body pre code, pre code');
+        const argsRaw = (argsCodeEl?.textContent || '').trim();
+        if (argsRaw) {
+          try {
+            const parsed = JSON.parse(argsRaw);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed;
+          } catch {}
+        }
+
+        const hash = `fncall-${stableHash(toolName + '::' + JSON.stringify(args))}`;
         if (state.seenHashes.has(hash)) continue;
         state.seenHashes.add(hash);
 
@@ -320,18 +335,23 @@
       }
 
       if (item.kind === 'function-call' && item.responseInput && document.contains(item.responseInput)) {
-        const payload = JSON.stringify(
-          results.length === 1 ? { result: results[0].output, ok: results[0].ok } : { results },
-          null,
-          2
-        );
+        // AI Studio's function response input is <input type="text">, so compact single-line JSON avoids newline stripping!
+        const payloadObj = results.length === 1
+          ? { ok: results[0].ok, result: results[0].output }
+          : { results };
+        const payload = JSON.stringify(payloadObj);
         setInputValue(item.responseInput, payload);
         if (state.autoSubmit) {
-          const submitBtn =
-            item.container?.querySelector('button[type="submit"], button[aria-label*="Submit" i], button[aria-label*="Send" i]') ||
-            null;
-          if (submitBtn) submitBtn.click();
-          else setTimeout(clickSendButton, 180);
+          setTimeout(() => {
+            const submitBtn =
+              item.container?.querySelector('form.input-form button[type="submit"], button[type="submit"], button[aria-label*="Submit" i], button[aria-label*="Send" i]') ||
+              null;
+            if (submitBtn && !submitBtn.disabled && submitBtn.getAttribute('aria-disabled') !== 'true') {
+              submitBtn.click();
+            } else {
+              clickSendButton();
+            }
+          }, 250);
         }
       } else {
         const replyBlock = results
@@ -345,7 +365,8 @@
         if (input) {
           setInputValue(input, replyBlock);
           if (state.autoSubmit) {
-            setTimeout(() => clickSendButton(), 200);
+            // Give Gemini's input bar ~350ms to swap the mic icon for the Send button
+            setTimeout(() => clickSendButton(), 350);
           }
         } else {
           await navigator.clipboard.writeText(replyBlock);
