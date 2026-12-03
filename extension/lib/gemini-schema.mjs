@@ -89,9 +89,17 @@ export function sanitizeSchemaForGemini(raw, depth = 0) {
   }
 
   if (type === 'array') {
-    out.items = node.items
+    let itemSchema = node.items
       ? sanitizeSchemaForGemini(node.items, depth + 1)
       : { type: 'string' };
+    // Gemini also rejects OBJECT items with empty properties inside arrays.
+    if (itemSchema.type === 'object' && !itemSchema.properties) {
+      itemSchema = {
+        type: 'string',
+        description: cleanText(`${itemSchema.description || 'item'} (JSON object string)`.trim(), 400),
+      };
+    }
+    out.items = itemSchema;
   }
 
   if (type === 'object') {

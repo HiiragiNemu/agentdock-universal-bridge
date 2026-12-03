@@ -17,6 +17,7 @@ test('sanitizeSchemaForGemini strips unsupported keywords and empty nested objec
     properties: {
       path: { type: ['string', 'null'], description: 'Target file path', default: '.' },
       tags: { type: 'array', description: 'Filter tags' },
+      records: { type: 'array', items: { type: 'object', properties: {} }, description: 'Arbitrary records' },
       mode: { anyOf: [{ type: 'string', enum: ['read', 'write'] }, { type: 'null' }] },
       meta: { type: 'object', properties: {}, description: 'Arbitrary metadata' },
     },
@@ -30,6 +31,7 @@ test('sanitizeSchemaForGemini strips unsupported keywords and empty nested objec
   assert.equal(out.properties.path.type, 'string');
   assert.equal('default' in out.properties.path, false);
   assert.deepEqual(out.properties.tags.items, { type: 'string' });
+  assert.equal(out.properties.records.items.type, 'string');
   assert.deepEqual(out.properties.mode.enum, ['read', 'write']);
   // Empty nested object downgraded to string hint for Gemini compatibility
   assert.equal(out.properties.meta.type, 'string');

@@ -20,6 +20,8 @@
     busy: false,
     mounting: false,
     aiStudioFnActive: false,
+    aiStudioVerifiedCount: 0,
+    lastMountError: '',
     halted: false,
     statusText: '正在连接本机 AgentDock...',
     pendingQueue: [], // { id, kind: 'fenced' | 'function-call', calls: [{tool, arguments}], element? }
@@ -524,6 +526,58 @@
     return /\/prompts\/new_chat\b/i.test(location.pathname) || location.pathname === '/' || location.pathname === '/prompts';
   }
 
+  function findCodeEditorTextarea(dialog) {
+    if (!dialog) return null;
+    const specific = dialog.querySelector('ms-tab[label="Code Editor"] ms-text-editor textarea');
+    if (specific && isVisible(specific)) return specific;
+    const fallback = dialog.querySelector('ms-text-editor textarea');
+    if (fallback && isVisible(fallback)) return fallback;
+    return null;
+  }
+
+  function writeAngularTextarea(ta, text) {
+    if (!ta) return false;
+    ta.click();
+    ta.focus();
+    const hadReadonly = ta.readOnly || ta.hasAttribute('readonly');
+    if (hadReadonly) {
+      ta.readOnly = false;
+      ta.removeAttribute('readonly');
+    }
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    if (setter) setter.call(ta, text);
+    else ta.value = text;
+    ta.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    ta.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertFromPaste', data: null }));
+    ta.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+
+    // If Angular FormControl stayed ng-pristine, retry via execCommand select+insertText
+    if (ta.value !== text || ta.classList.contains('ng-pristine')) {
+      try {
+        ta.focus();
+        ta.select();
+        document.execCommand('insertText', false, text);
+      } catch {}
+      if (ta.value !== text) {
+        if (setter) setter.call(ta, text);
+        else ta.value = text;
+      }
+      ta.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      ta.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+    }
+    ta.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, composed: true, key: ' ' }));
+    return ta.value.trim().length > 0;
+  }
+
+  async function ensureCodeEditorTab(dialog) {
+    const tabs = [...dialog.querySelectorAll('div[role="tablist"] button[role="tab"], button[role="tab"]')];
+    const codeTab = tabs.find(b => /code\s*editor/i.test(b.textContent || ''));
+    if (codeTab && codeTab.getAttribute('aria-selected') !== 'true') {
+      codeTab.click();
+      await sleepMs(220);
+    }
+  }
+
   async function mountAiStudioTools({ enableAutoRun = true, isAuto = false } = {}) {
     if (SITE !== 'aistudio' || state.mounting) return false;
     state.mounting = true;
@@ -601,26 +655,26 @@
       }
 
       // 4. Ensure Code Editor tab is active
-      const tabs = [...dialog.querySelectorAll('div[role="tablist"] button[role="tab"], button[role="tab"]')];
-      const codeTab = tabs.find(b => /code\s*editor/i.test(b.textContent || ''));
-      if (codeTab && codeTab.getAttribute('aria-selected') !== 'true') {
-        codeTab.click();
-        await sleepMs(200);
-      }
+      await ensureCodeEditorTab(dialog);
 
-      // 5. Fill all sanitized AgentDock declarations into the Code Editor <textarea>
-      const editorTextarea = await waitForCondition(
-        () => dialog.querySelector('ms-tab[label="Code Editor"] ms-text-editor textarea, ms-text-editor textarea, textarea'),
-        2500,
-        100
-      );
+      // 5. Wait for Code Editor <textarea> to be visible AND free of transient readonly attribute
+      const editorTextarea =
+        (await waitForCondition(() => {
+          const ta = findCodeEditorTextarea(dialog);
+          return ta && !ta.readOnly && !ta.hasAttribute('readonly') ? ta : null;
+        }, 1800, 100)) ||
+        (await waitForCondition(() => findCodeEditorTextarea(dialog), 1500, 100));
       if (!editorTextarea) {
         throw new Error('未找到 Code Editor 输入框');
       }
-      setInputValue(editorTextarea, fnRes.json);
-      await sleepMs(250);
 
-      // 6. Click Save and wait for dialog to close
+      writeAngularTextarea(editorTextarea, fnRes.json);
+      await sleepMs(280);
+      if (!editorTextarea.value || !editorTextarea.value.trim().startsWith('[')) {
+        throw new Error('未能将工具声明 JSON 写入 Code Editor');
+      }
+
+      // 6. Click Save — note AI Studio validates ONLY on Save click and renders <div class="error"> on failure
       const saveBtn = await waitForCondition(() => {
         const btn = dialog.querySelector(
           'button[aria-label="Save the current function declarations"], mat-dialog-actions button.ms-button-primary, mat-dialog-actions button[type="submit"]'
@@ -628,14 +682,58 @@
         return btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true' ? btn : null;
       }, 2500, 100);
       if (!saveBtn) {
-        const errHint = (dialog.querySelector('.error, .mat-mdc-form-field-error, [role="alert"]')?.textContent || '').trim();
-        throw new Error(errHint ? `Schema 校验未通过：${errHint}` : 'Save 按钮未启用，请检查弹窗内的 JSON 提示');
+        throw new Error('未找到可用的 Save 按钮');
       }
 
       saveBtn.click();
-      await waitForCondition(() => !document.querySelector('ms-edit-function-declarations-dialog'), 3000, 100);
+      const saveOutcome = await waitForCondition(() => {
+        const curDialog = document.querySelector('ms-edit-function-declarations-dialog');
+        if (!curDialog) return { closed: true };
+        const errEl = curDialog.querySelector('.error, .v3-font-body.error, [role="alert"]');
+        const errText = (errEl?.textContent || '').trim();
+        if (errText && isVisible(errEl)) return { closed: false, error: errText };
+        return null;
+      }, 3500, 100);
 
-      // 7. Enable Auto-Run so model tool calls execute & return automatically without manual clicks
+      if (!saveOutcome || !saveOutcome.closed) {
+        const errMsg = saveOutcome?.error || '点击 Save 后弹窗未关闭（可能存在 Schema 校验错误）';
+        throw new Error(`AI Studio 拒绝保存工具声明：${errMsg}`);
+      }
+
+      // 7. Mandatory post-save persistence verification (prevents false green when Save persisted empty [])
+      await sleepMs(220);
+      let persistedCount = 0;
+      const verifyEditBtn = getAiStudioToolControls().editBtn;
+      if (verifyEditBtn && !verifyEditBtn.disabled && verifyEditBtn.getAttribute('aria-disabled') !== 'true') {
+        verifyEditBtn.click();
+        const vDialog = await waitForCondition(
+          () => document.querySelector('ms-edit-function-declarations-dialog'),
+          2500,
+          100
+        );
+        if (vDialog) {
+          await ensureCodeEditorTab(vDialog);
+          const vTa = await waitForCondition(() => findCodeEditorTextarea(vDialog), 1500, 100);
+          const rawSaved = (vTa?.value || '').trim();
+          if (rawSaved.startsWith('[')) {
+            try {
+              const parsed = JSON.parse(rawSaved);
+              if (Array.isArray(parsed)) persistedCount = parsed.length;
+            } catch {}
+          }
+          const closeBtn = vDialog.querySelector('button[aria-label="close"][matdialogclose], button[aria-label="close"]');
+          if (closeBtn) closeBtn.click();
+          await waitForCondition(() => !document.querySelector('ms-edit-function-declarations-dialog'), 2000, 100);
+        }
+      }
+
+      if (persistedCount === 0) {
+        try { await navigator.clipboard.writeText(fnRes.json); } catch {}
+        state.aiStudioVerifiedCount = 0;
+        throw new Error('保存后复核发现 Code Editor 为空（0 个工具），已将 JSON 复制到剪贴板，请手动点右侧 Edit 粘贴保存。');
+      }
+
+      // 8. Enable Auto-Run so model tool calls execute & return automatically without manual clicks
       if (enableAutoRun && !state.autoRun) {
         state.autoRun = true;
         state.halted = false;
@@ -643,11 +741,17 @@
         await sendBg({ type: 'SET_AUTO_RUN', autoRun: true }).catch(() => {});
       }
 
+      state.lastMountError = '';
+      state.aiStudioVerifiedCount = persistedCount;
       state.aiStudioFnActive = isAiStudioFunctionCallingActive() || true;
-      state.statusText = `AI Studio 已就绪！已自动挂载 ${fnRes.count} 个本机工具${state.autoRun ? '并开启自动执行' : ''}，现在直接提问即可控制电脑。`;
+      const hasOldTurns = Boolean(document.querySelector('ms-chat-turn, [data-turn-role="Model"], [data-turn-role="User"]'));
+      state.statusText = `AI Studio 已就绪！已实测持久化 ${persistedCount} 个本机工具${state.autoRun ? '并开启自动执行' : ''}。${hasOldTurns ? '（若旧对话之前拒绝过，建议新建空白对话直接提问）' : '现在直接提问即可控制电脑。'}`;
       return true;
     } catch (err) {
-      state.statusText = `自动挂载失败：${err.message}`;
+      state.aiStudioVerifiedCount = 0;
+      state.lastMountError = err.message || String(err);
+      state.statusText = `自动挂载失败：${state.lastMountError}`;
+      if (!isAuto) state.expanded = true;
       return false;
     } finally {
       state.mounting = false;
@@ -787,22 +891,24 @@
   }
 
   function renderHud() {
-    const aiReady = SITE !== 'aistudio' || state.aiStudioFnActive;
-    const dotClass = !state.connected
+    const aiReady = SITE !== 'aistudio' || (state.aiStudioFnActive && !state.lastMountError);
+    const dotClass = !state.connected || state.lastMountError
       ? 'err'
       : !state.hasToken || state.toolCount === 0 || !aiReady
         ? 'warn'
         : 'ok';
 
     if (!state.expanded) {
-      const needMount = SITE === 'aistudio' && state.connected && state.hasToken && state.toolCount > 0 && !state.aiStudioFnActive;
+      const needMount = SITE === 'aistudio' && state.connected && state.hasToken && state.toolCount > 0 && (!state.aiStudioFnActive || Boolean(state.lastMountError));
       const pillLabel = !state.connected
         ? 'AgentDock 离线'
-        : needMount
-          ? `AgentDock v${esc(state.version)} · 未挂载`
-          : SITE === 'aistudio' && state.aiStudioFnActive
-            ? `AgentDock 已就绪 (${state.selectedToolCount || state.toolCount})`
-            : `AgentDock ${state.version ? `v${esc(state.version)}` : ''}`;
+        : state.lastMountError
+          ? 'AgentDock · 挂载失败'
+          : needMount
+            ? `AgentDock v${esc(state.version)} · 未挂载`
+            : SITE === 'aistudio' && state.aiStudioFnActive
+              ? `AgentDock 已就绪 (${state.aiStudioVerifiedCount || state.selectedToolCount || state.toolCount})`
+              : `AgentDock ${state.version ? `v${esc(state.version)}` : ''}`;
 
       rootEl.innerHTML = `
         <div class="pill" id="openBtn" title="打开 AgentDock 本机控制面板">
@@ -1021,6 +1127,7 @@
       const urlChanged = location.href !== state.lastObservedUrl;
       if (urlChanged) {
         state.lastObservedUrl = location.href;
+        state.aiStudioVerifiedCount = 0;
         // Allow fresh auto-attach when navigating back to /prompts/new_chat
         if (/\/prompts\/new_chat\b/i.test(location.pathname)) {
           state.autoAttachAttemptedUrls.delete(`${location.pathname}${location.search}`);
