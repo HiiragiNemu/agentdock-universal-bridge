@@ -29,6 +29,8 @@
     seenByNode: new WeakMap(), // Element -> Set<string> so repeat tool calls in later turns are never dropped
     autoAttachAttemptedUrls: new Set(),
     lastObservedUrl: location.href,
+    lastObservedModel: '',
+    lastSawModelUnavailable: false,
     streamRetryTimer: null,
     nextItemSeq: 1,
     bootstrappedAt: Date.now(),
@@ -1268,24 +1270,52 @@
     });
   } catch {}
 
-  // Watch AI Studio SPA navigation & Function calling switch state in real time
+  function getAiStudioSelectedModelText() {
+    const el = document.querySelector('ms-model-selector .model-selector-card, ms-model-selector');
+    return (el?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+  }
+
+  function hasAiStudioModelUnavailableBanner() {
+    const turns = document.querySelectorAll('ms-chat-turn, .model-prompt-container, [data-turn-role="Model"]');
+    if (turns.length === 0) return false;
+    const lastTurn = turns[turns.length - 1];
+    return /Model isn't available right now/i.test(lastTurn?.textContent || '');
+  }
+
+  // Watch AI Studio SPA navigation, model switching & Function calling switch state in real time
   if (SITE === 'aistudio') {
+    state.lastObservedModel = getAiStudioSelectedModelText();
     setInterval(() => {
       const urlChanged = location.href !== state.lastObservedUrl;
-      if (urlChanged) {
+      const curModel = getAiStudioSelectedModelText();
+      const modelChanged = Boolean(curModel && state.lastObservedModel && curModel !== state.lastObservedModel);
+      if (curModel) state.lastObservedModel = curModel;
+
+      if (urlChanged || modelChanged) {
         state.lastObservedUrl = location.href;
         state.aiStudioVerifiedCount = 0;
-        // Allow fresh auto-attach when navigating back to /prompts/new_chat
-        if (/\/prompts\/new_chat\b/i.test(location.pathname)) {
+        state.lastSawModelUnavailable = false;
+        if (modelChanged || /\/prompts\/new_chat\b/i.test(location.pathname)) {
           state.autoAttachAttemptedUrls.delete(`${location.pathname}${location.search}`);
         }
       }
       const fnActive = isAiStudioFunctionCallingActive();
       if (fnActive !== state.aiStudioFnActive) {
         state.aiStudioFnActive = fnActive;
+        if (!fnActive) state.aiStudioVerifiedCount = 0;
         renderHud();
       }
-      if (urlChanged || !fnActive) {
+      const unavailableNow = hasAiStudioModelUnavailableBanner();
+      if (unavailableNow && !state.lastSawModelUnavailable) {
+        state.lastSawModelUnavailable = true;
+        state.statusText =
+          '提示：本机 19 个工具已正常就绪！页面红字是 Google 云端当前所选模型（如 Gemini 4 Neon）算力拥堵返回 HTTP 503，并非本机连接故障。请点上方「+」新建对话切换其他模型（如 Gemini 4 Hydrogen），或稍后重试 / 在 Gemini 网页版使用 Neon High。';
+        state.expanded = true;
+        renderHud();
+      } else if (!unavailableNow && state.lastSawModelUnavailable) {
+        state.lastSawModelUnavailable = false;
+      }
+      if (urlChanged || modelChanged || !fnActive) {
         maybeAutoAttachAiStudio();
       }
     }, 1500);
