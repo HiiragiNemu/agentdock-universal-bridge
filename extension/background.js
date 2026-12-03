@@ -12,6 +12,7 @@ const DEFAULT_CONFIG = {
   preset: 'all',
   autoRun: false,
   autoSubmit: true,
+  autoAttachAiStudio: true,
   maxAutoSteps: 10,
   maxOutputChars: 16000,
 };
@@ -43,6 +44,7 @@ function sanitizeConfigForContent(cfg) {
     preset: cfg.preset,
     autoRun: Boolean(cfg.autoRun),
     autoSubmit: Boolean(cfg.autoSubmit),
+    autoAttachAiStudio: cfg.autoAttachAiStudio !== false,
     maxAutoSteps: Number(cfg.maxAutoSteps) || 10,
     maxOutputChars: Number(cfg.maxOutputChars) || 16000,
   };
@@ -123,6 +125,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           : DEFAULT_CONFIG.preset,
         autoRun: Boolean(message.config?.autoRun),
         autoSubmit: message.config?.autoSubmit !== false,
+        autoAttachAiStudio: message.config?.autoAttachAiStudio !== false,
         maxAutoSteps: Math.max(1, Math.min(50, Number(message.config?.maxAutoSteps) || 10)),
         maxOutputChars: Math.max(2000, Math.min(64000, Number(message.config?.maxOutputChars) || 16000)),
       };
@@ -141,6 +144,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const autoRun = Boolean(message.autoRun);
       await chrome.storage.local.set({ autoRun });
       return { ok: true, autoRun };
+    }
+
+    if (type === 'SET_AUTO_ATTACH') {
+      const autoAttachAiStudio = Boolean(message.autoAttachAiStudio);
+      await chrome.storage.local.set({ autoAttachAiStudio });
+      return { ok: true, autoAttachAiStudio };
     }
 
     if (type === 'GET_CONTENT_STATE') {

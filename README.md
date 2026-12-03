@@ -40,12 +40,10 @@
    - 粘贴 **AgentDock 控制面板** 中的 **Bearer Token**（仅保存在本地 `chrome.storage.local`，页面 JS 无法读取）
    - 点击 **保存并测试连接**，看到绿色 `v1.2.0 · XX 工具` 即成功。
 4. 打开 `https://aistudio.google.com`：
-   - **原生 Function Calling 模式（推荐）**：
-     1. 右侧面板先关闭 **`Grounding with Google Search`**（与 Function calling 互斥）；
-     2. 打开 **`Function calling`** → 点击 **`Edit`** → 切到 **`Code Editor`**；
-     3. 在右下角 `AgentDock` 悬浮面板点击 **「🧩 复制函数 JSON」**（已自动清洗为 Gemini 兼容 Schema），粘贴并保存；
-     4. 直接给模型下达任务（如「读取桌面目录并查看本机硬件信息」），模型触发 Function Call 时右下角面板会自动检测，可一键执行或勾选 **「自动执行循环」** 自动回填并发送 `Function response`。
-   - **通用工具协议模式**：也可直接点 **「📋 注入控制提示词」**，通过 ```` ```agentdock-tool ... ``` ```` 代码块驱动本机工具。
+   - **原生 Function Calling 全自动模式（推荐 · `v1.0.2+` 零手动操作）**：
+     1. 打开空白新对话（`/prompts/new_chat`）时，扩展会**自动**关闭与 Function Calling 互斥的 `Grounding with Google Search` / `URL context` / `Code execution` → 开启 `Function calling` → 打开 `Edit` 写入全部清洗后的 AgentDock 工具声明并保存 → 自动开启 **「自动执行循环」**。
+     2. 如果是在已有旧对话里，右下角悬浮球会显示 **`🟡 未挂载 [⚡ 一键挂载]`**，点击 **`⚡ 一键挂载`** 同样 2 秒内全自动配置完毕，变绿显示 **`🟢 AgentDock 已就绪`** 后直接提问即可控制电脑（如「读取我的本地计算机配置」）。
+   - **通用工具协议模式**：也可展开面板点 **「📋 注入控制提示词」**，通过 ```` ```agentdock-tool ... ``` ```` 代码块驱动本机工具。
 
 ---
 

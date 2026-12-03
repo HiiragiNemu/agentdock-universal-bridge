@@ -47,6 +47,7 @@ async function init() {
     $('maxAutoSteps').value = c.maxAutoSteps || 10;
     $('autoRun').checked = Boolean(c.autoRun);
     $('autoSubmit').checked = c.autoSubmit !== false;
+    $('autoAttachAiStudio').checked = c.autoAttachAiStudio !== false;
     await refreshStatus();
   } catch (err) {
     setStatus(err.message, 'err');
@@ -71,6 +72,7 @@ $('saveAndTestBtn').addEventListener('click', async () => {
         maxAutoSteps: Number($('maxAutoSteps').value) || 10,
         autoRun: $('autoRun').checked,
         autoSubmit: $('autoSubmit').checked,
+        autoAttachAiStudio: $('autoAttachAiStudio').checked,
       },
     });
     await refreshStatus();

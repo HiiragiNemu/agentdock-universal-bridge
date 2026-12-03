@@ -14,14 +14,19 @@
     selectedToolCount: 0,
     autoRun: false,
     autoSubmit: true,
+    autoAttachAiStudio: true,
     maxAutoSteps: 10,
     autoSteps: 0,
     busy: false,
+    mounting: false,
+    aiStudioFnActive: false,
     halted: false,
     statusText: '正在连接本机 AgentDock...',
     pendingQueue: [], // { id, kind: 'fenced' | 'function-call', calls: [{tool, arguments}], element? }
     history: [],
     seenByNode: new WeakMap(), // Element -> Set<string> so repeat tool calls in later turns are never dropped
+    autoAttachAttemptedUrls: new Set(),
+    lastObservedUrl: location.href,
     streamRetryTimer: null,
     nextItemSeq: 1,
     bootstrappedAt: Date.now(),
@@ -446,6 +451,7 @@
       state.hasToken = Boolean(res.config?.hasToken);
       state.autoRun = Boolean(res.config?.autoRun);
       state.autoSubmit = res.config?.autoSubmit !== false;
+      state.autoAttachAiStudio = res.config?.autoAttachAiStudio !== false;
       state.maxAutoSteps = Number(res.config?.maxAutoSteps) || 10;
       state.toolCount = res.toolCount || 0;
       state.selectedToolCount = res.selectedToolCount || 0;
@@ -457,6 +463,214 @@
     } catch {
       // Ignore transient errors
     }
+    if (SITE === 'aistudio') {
+      state.aiStudioFnActive = isAiStudioFunctionCallingActive();
+    }
+  }
+
+  function sleepMs(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  async function waitForCondition(fn, timeoutMs = 2500, intervalMs = 100) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const val = fn();
+      if (val) return val;
+      await sleepMs(intervalMs);
+    }
+    return fn();
+  }
+
+  function getAiStudioToolControls() {
+    return {
+      fnSwitch: document.querySelector(
+        'button[role="switch"][aria-label="Function calling"], ms-run-settings-slide-toggle[toggleclass="function-calling-toggle"] button[role="switch"]'
+      ),
+      editBtn: document.querySelector(
+        'button.edit-function-declarations-button, button[aria-label="Edit function declarations"]'
+      ),
+      blockers: [
+        document.querySelector(
+          'button[role="switch"][aria-label="Grounding with Google Search"], ms-run-settings-slide-toggle[toggleclass="search-as-a-tool-toggle"] button[role="switch"]'
+        ),
+        document.querySelector(
+          'button[role="switch"][aria-label="Browse the url context"], ms-browse-as-a-tool button[role="switch"]'
+        ),
+        document.querySelector(
+          'button[role="switch"][aria-label="Code execution"], ms-run-settings-slide-toggle[toggleclass="code-execution-toggle"] button[role="switch"]'
+        ),
+      ].filter(Boolean),
+      removeChips: [
+        document.querySelector('button[aria-label="Remove Grounding with Google Search"]'),
+        document.querySelector('button[aria-label="Remove URL context"]'),
+        document.querySelector('button[aria-label="Remove Code execution"]'),
+      ].filter(Boolean),
+    };
+  }
+
+  function isAiStudioFunctionCallingActive() {
+    if (SITE !== 'aistudio') return false;
+    const { fnSwitch } = getAiStudioToolControls();
+    if (fnSwitch && fnSwitch.getAttribute('aria-checked') === 'true') return true;
+    const chipNames = [...document.querySelectorAll('ms-horizontal-scroll.enabled-tool-container .tool-name, .enabled-tool .tool-name')];
+    return chipNames.some(el => /function\s*calling/i.test(el.textContent || ''));
+  }
+
+  function isAiStudioEmptyNewChat() {
+    if (SITE !== 'aistudio') return false;
+    const hasTurns = Boolean(document.querySelector('ms-chat-turn, [data-turn-role="Model"], [data-turn-role="User"]'));
+    if (hasTurns) return false;
+    return /\/prompts\/new_chat\b/i.test(location.pathname) || location.pathname === '/' || location.pathname === '/prompts';
+  }
+
+  async function mountAiStudioTools({ enableAutoRun = true, isAuto = false } = {}) {
+    if (SITE !== 'aistudio' || state.mounting) return false;
+    state.mounting = true;
+    state.statusText = isAuto ? '正在自动挂载本机 AgentDock 工具到 AI Studio...' : '正在一键配置 AI Studio Function Calling...';
+    renderHud();
+
+    try {
+      const fnRes = await sendBg({ type: 'GET_AI_STUDIO_JSON' });
+      let ctrls = getAiStudioToolControls();
+
+      // If Run settings right panel is collapsed on narrow screens, try opening it first
+      if (!ctrls.fnSwitch) {
+        const openSettingsBtn = document.querySelector(
+          'button[aria-label*="Toggle run settings" i], button[aria-label*="Run settings" i]'
+        );
+        if (openSettingsBtn && isVisible(openSettingsBtn)) {
+          openSettingsBtn.click();
+          await sleepMs(350);
+          ctrls = getAiStudioToolControls();
+        }
+      }
+
+      if (!ctrls.fnSwitch) {
+        throw new Error('未找到 AI Studio 右侧 Function calling 开关（请展开右侧 Run settings 面板后重试）');
+      }
+
+      // 1. Disable ALL 3 mutually exclusive tools (Google Search, URL context, Code execution)
+      for (const sw of ctrls.blockers) {
+        if (sw.getAttribute('aria-checked') === 'true' && !sw.disabled && sw.getAttribute('aria-disabled') !== 'true') {
+          sw.click();
+          await sleepMs(140);
+        }
+      }
+      // Fallback: remove blocking chips from bottom toolbar if switches were hidden
+      for (const rm of ctrls.removeChips) {
+        if (isVisible(rm) && !rm.disabled) {
+          rm.click();
+          await sleepMs(140);
+        }
+      }
+
+      // Wait for Function calling switch to become enabled
+      const fnReady = await waitForCondition(() => {
+        const { fnSwitch } = getAiStudioToolControls();
+        return fnSwitch && !fnSwitch.disabled && fnSwitch.getAttribute('aria-disabled') !== 'true' ? fnSwitch : null;
+      }, 2200, 100);
+      if (!fnReady) {
+        throw new Error('Function calling 开关仍处于禁用状态，请先关闭右侧互斥工具（Google Search / URL context / Code execution）');
+      }
+
+      // 2. Turn ON Function calling
+      if (fnReady.getAttribute('aria-checked') !== 'true') {
+        fnReady.click();
+        await sleepMs(200);
+      }
+
+      // Wait for Edit button to become enabled
+      const editBtn = await waitForCondition(() => {
+        const { editBtn: eb } = getAiStudioToolControls();
+        return eb && !eb.disabled && eb.getAttribute('aria-disabled') !== 'true' ? eb : null;
+      }, 2200, 100);
+      if (!editBtn) {
+        throw new Error('Function calling 的 Edit 按钮未启用');
+      }
+
+      // 3. Open Edit Function Declarations modal
+      editBtn.click();
+      const dialog = await waitForCondition(
+        () => document.querySelector('ms-edit-function-declarations-dialog'),
+        3500,
+        100
+      );
+      if (!dialog) {
+        throw new Error('未能打开 Function declarations 编辑弹窗');
+      }
+
+      // 4. Ensure Code Editor tab is active
+      const tabs = [...dialog.querySelectorAll('div[role="tablist"] button[role="tab"], button[role="tab"]')];
+      const codeTab = tabs.find(b => /code\s*editor/i.test(b.textContent || ''));
+      if (codeTab && codeTab.getAttribute('aria-selected') !== 'true') {
+        codeTab.click();
+        await sleepMs(200);
+      }
+
+      // 5. Fill all sanitized AgentDock declarations into the Code Editor <textarea>
+      const editorTextarea = await waitForCondition(
+        () => dialog.querySelector('ms-tab[label="Code Editor"] ms-text-editor textarea, ms-text-editor textarea, textarea'),
+        2500,
+        100
+      );
+      if (!editorTextarea) {
+        throw new Error('未找到 Code Editor 输入框');
+      }
+      setInputValue(editorTextarea, fnRes.json);
+      await sleepMs(250);
+
+      // 6. Click Save and wait for dialog to close
+      const saveBtn = await waitForCondition(() => {
+        const btn = dialog.querySelector(
+          'button[aria-label="Save the current function declarations"], mat-dialog-actions button.ms-button-primary, mat-dialog-actions button[type="submit"]'
+        );
+        return btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true' ? btn : null;
+      }, 2500, 100);
+      if (!saveBtn) {
+        const errHint = (dialog.querySelector('.error, .mat-mdc-form-field-error, [role="alert"]')?.textContent || '').trim();
+        throw new Error(errHint ? `Schema 校验未通过：${errHint}` : 'Save 按钮未启用，请检查弹窗内的 JSON 提示');
+      }
+
+      saveBtn.click();
+      await waitForCondition(() => !document.querySelector('ms-edit-function-declarations-dialog'), 3000, 100);
+
+      // 7. Enable Auto-Run so model tool calls execute & return automatically without manual clicks
+      if (enableAutoRun && !state.autoRun) {
+        state.autoRun = true;
+        state.halted = false;
+        state.autoSteps = 0;
+        await sendBg({ type: 'SET_AUTO_RUN', autoRun: true }).catch(() => {});
+      }
+
+      state.aiStudioFnActive = isAiStudioFunctionCallingActive() || true;
+      state.statusText = `AI Studio 已就绪！已自动挂载 ${fnRes.count} 个本机工具${state.autoRun ? '并开启自动执行' : ''}，现在直接提问即可控制电脑。`;
+      return true;
+    } catch (err) {
+      state.statusText = `自动挂载失败：${err.message}`;
+      return false;
+    } finally {
+      state.mounting = false;
+      state.aiStudioFnActive = isAiStudioFunctionCallingActive();
+      renderHud();
+    }
+  }
+
+  function maybeAutoAttachAiStudio() {
+    if (SITE !== 'aistudio') return;
+    if (!state.autoAttachAiStudio || !state.connected || !state.hasToken || state.toolCount === 0) return;
+    if (state.mounting || state.busy) return;
+    if (isAiStudioFunctionCallingActive()) {
+      state.aiStudioFnActive = true;
+      return;
+    }
+    if (!isAiStudioEmptyNewChat()) return;
+    const { fnSwitch } = getAiStudioToolControls();
+    if (!fnSwitch) return;
+    const key = `${location.pathname}${location.search}`;
+    if (state.autoAttachAttemptedUrls.has(key)) return;
+    state.autoAttachAttemptedUrls.add(key);
+    void mountAiStudioTools({ enableAutoRun: true, isAuto: true });
   }
 
   async function pingHost() {
@@ -468,6 +682,8 @@
       state.selectedToolCount = res.selectedToolCount || 0;
       if (res.toolsError) {
         state.statusText = `在线 (v${state.version}) · ${res.toolsError}`;
+      } else if (SITE === 'aistudio' && !isAiStudioFunctionCallingActive()) {
+        state.statusText = `本机 AgentDock v${state.version} 在线（${state.selectedToolCount}/${state.toolCount} 工具），但本页尚未启用 Function Calling，点下方「一键挂载」即可。`;
       } else {
         state.statusText = `已连本机 AgentDock v${state.version}（${state.selectedToolCount}/${state.toolCount} 工具）`;
       }
@@ -477,6 +693,7 @@
     }
     await refreshContentState();
     renderHud();
+    maybeAutoAttachAiStudio();
   }
 
   // ---- Shadow DOM Floating HUD ----
@@ -497,6 +714,13 @@
       backdrop-filter: blur(10px);
     }
     .pill:hover { border-color: #58a6ff; }
+    .pill-action {
+      margin-left: 4px; padding: 2px 8px; border-radius: 999px;
+      background: #238636; border: 1px solid #2ea043; color: #fff;
+      font-size: 11px; font-weight: 600; cursor: pointer;
+    }
+    .pill-action:hover { background: #2ea043; }
+    .full-btn { width: 100%; padding: 8px 10px; font-weight: 600; }
     .dot { width: 8px; height: 8px; border-radius: 50%; background: #6e7681; flex-shrink: 0; }
     .dot.ok { background: #3fb950; box-shadow: 0 0 8px #3fb95099; }
     .dot.warn { background: #d29922; }
@@ -563,15 +787,35 @@
   }
 
   function renderHud() {
-    const dotClass = !state.connected ? 'err' : !state.hasToken || state.toolCount === 0 ? 'warn' : 'ok';
+    const aiReady = SITE !== 'aistudio' || state.aiStudioFnActive;
+    const dotClass = !state.connected
+      ? 'err'
+      : !state.hasToken || state.toolCount === 0 || !aiReady
+        ? 'warn'
+        : 'ok';
+
     if (!state.expanded) {
+      const needMount = SITE === 'aistudio' && state.connected && state.hasToken && state.toolCount > 0 && !state.aiStudioFnActive;
+      const pillLabel = !state.connected
+        ? 'AgentDock 离线'
+        : needMount
+          ? `AgentDock v${esc(state.version)} · 未挂载`
+          : SITE === 'aistudio' && state.aiStudioFnActive
+            ? `AgentDock 已就绪 (${state.selectedToolCount || state.toolCount})`
+            : `AgentDock ${state.version ? `v${esc(state.version)}` : ''}`;
+
       rootEl.innerHTML = `
         <div class="pill" id="openBtn" title="打开 AgentDock 本机控制面板">
           <span class="dot ${dotClass}"></span>
-          <span>AgentDock ${state.version ? `v${esc(state.version)}` : ''}</span>
+          <span>${pillLabel}</span>
+          ${needMount ? `<button class="pill-action" id="quickMountBtn" ${state.mounting ? 'disabled' : ''}>${state.mounting ? '挂载中...' : '⚡ 一键挂载'}</button>` : ''}
           ${state.pendingQueue.length > 0 ? `<span class="count">${state.pendingQueue.length}</span>` : ''}
         </div>
       `;
+      shadow.getElementById('quickMountBtn')?.addEventListener('click', e => {
+        e.stopPropagation();
+        void mountAiStudioTools({ enableAutoRun: true, isAuto: false });
+      });
       shadow.getElementById('openBtn')?.addEventListener('click', () => {
         state.expanded = true;
         renderHud();
@@ -619,6 +863,23 @@
          </div>`
       : '';
 
+    const aiStudioMountBlock =
+      SITE === 'aistudio' && state.hasToken && state.toolCount > 0
+        ? `<button class="primary full-btn" id="mountAiStudioBtn" ${state.mounting ? 'disabled' : ''}>
+             ${
+               state.mounting
+                 ? '⏳ 正在自动配置 AI Studio...'
+                 : state.aiStudioFnActive
+                   ? `🔄 重新挂载 ${state.selectedToolCount || state.toolCount} 个工具到本页 AI Studio`
+                   : `⚡ 一键接入本页 AI Studio（自动挂载 ${state.selectedToolCount || state.toolCount} 工具 + 开自动执行）`
+             }
+           </button>
+           <label class="toggle">
+             <input type="checkbox" id="autoAttachChk" ${state.autoAttachAiStudio ? 'checked' : ''} />
+             <span>AI Studio 新对话自动挂载全部本机工具</span>
+           </label>`
+        : '';
+
     rootEl.innerHTML = `
       <div class="panel">
         <div class="top">
@@ -634,6 +895,7 @@
 
         <div class="status">${esc(state.statusText)}</div>
         ${warnBanner}
+        ${aiStudioMountBlock}
 
         <div class="row">
           <label class="toggle">
@@ -661,6 +923,14 @@
       renderHud();
     });
     shadow.getElementById('refreshBtn')?.addEventListener('click', () => void pingHost());
+    shadow.getElementById('mountAiStudioBtn')?.addEventListener('click', () => {
+      void mountAiStudioTools({ enableAutoRun: true, isAuto: false });
+    });
+    shadow.getElementById('autoAttachChk')?.addEventListener('change', async e => {
+      state.autoAttachAiStudio = e.target.checked;
+      await sendBg({ type: 'SET_AUTO_ATTACH', autoAttachAiStudio: state.autoAttachAiStudio }).catch(() => {});
+      if (state.autoAttachAiStudio) maybeAutoAttachAiStudio();
+    });
     shadow.getElementById('autoRunChk')?.addEventListener('change', async e => {
       state.autoRun = e.target.checked;
       state.halted = false;
@@ -736,14 +1006,36 @@
     });
   }
 
-  // Auto-refresh HUD status immediately when user saves Bearer Token in popup
+  // Auto-refresh HUD status immediately when user saves Bearer Token or settings in popup
   try {
     chrome.storage?.onChanged?.addListener((changes, area) => {
-      if (area === 'local' && (changes.token || changes.mcpUrl || changes.preset || changes.autoRun)) {
+      if (area === 'local' && (changes.token || changes.mcpUrl || changes.preset || changes.autoRun || changes.autoAttachAiStudio)) {
         void pingHost();
       }
     });
   } catch {}
+
+  // Watch AI Studio SPA navigation & Function calling switch state in real time
+  if (SITE === 'aistudio') {
+    setInterval(() => {
+      const urlChanged = location.href !== state.lastObservedUrl;
+      if (urlChanged) {
+        state.lastObservedUrl = location.href;
+        // Allow fresh auto-attach when navigating back to /prompts/new_chat
+        if (/\/prompts\/new_chat\b/i.test(location.pathname)) {
+          state.autoAttachAttemptedUrls.delete(`${location.pathname}${location.search}`);
+        }
+      }
+      const fnActive = isAiStudioFunctionCallingActive();
+      if (fnActive !== state.aiStudioFnActive) {
+        state.aiStudioFnActive = fnActive;
+        renderHud();
+      }
+      if (urlChanged || !fnActive) {
+        maybeAutoAttachAiStudio();
+      }
+    }, 1500);
+  }
 
   // Bootstrap: ignore pre-existing blocks in already-open chat history
   setTimeout(() => {
