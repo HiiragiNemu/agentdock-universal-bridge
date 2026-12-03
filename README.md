@@ -1,60 +1,130 @@
 # AgentDock Universal Bridge
 
-一套**无 Docker、无 Linux 隔离壳、直接操控原生 Windows/macOS/Linux 宿主机**的通用本地控制桥接方案，基于你本机运行的原生 [**AgentDock v1.2.0**](https://github.com/uvwt/agentdock)，同时打通：
+> Zero-Docker, non-isolated local host control bridge for **Google AI Studio**, **Gemini Web**, and **ChatGPT** powered by native [**AgentDock v1.2.0+**](https://github.com/uvwt/agentdock).
 
-- **ChatGPT 网页版**（原生远程 MCP 插件）
-- **Gemini 网页版 & Gemini 桌面客户端**（原生远程 MCP + 浏览器扩展免隔离兜底）
-- **Google AI Studio（如 Gemini 4 Neon）**（Chrome MV3 扩展直连本机 AgentDock，支持原生 Function Calling 自动执行与通用工具协议循环）
+一套**无 Docker、无 Linux 隔离壳、直接操控原生 Windows/macOS/Linux 宿主机**的通用本地控制桥接方案，围绕你本机运行的原生 **AgentDock**（`http://127.0.0.1:8765/mcp`），同时打通三大入口：
+
+- **Google AI Studio (`aistudio.google.com`)**：Chrome MV3 扩展直连本机 AgentDock，支持原生 **Function Calling**（自动清洗 Gemini JSON Schema + 一键/自动执行本机工具并回填 `Function response`）与通用工具循环。
+- **Gemini 网页版 (`gemini.google.com`)**：支持原生远程 MCP（Connected Apps / Developer Mode）+ **本地 Google OAuth 持久化防吊销兼容代理**（彻底解决 Google 重复刷新导致 AgentDock 吊销授权的问题，见 `uvwt/agentdock#272`）。
+- **ChatGPT 网页版 (`chatgpt.com`)**：100% 保持原样透传兼容，不破坏已有插件与 OAuth 授权。
 
 ---
 
-## 为什么不需要 Docker / LoomWard 隔离壳？
+## 组件一览
 
-- `CyberNova2333/loomward` 默认把命令和文件关进一次性 Linux Docker 容器（显示 `2 CPUs / 2 GiB` 资源配额、只挂载单一工作区、每次命令人工审批），定位偏强隔离审计。
-- 如果你的目标是**像本地 Antigravity 一样直接操控本机文件、终端命令、Git、浏览器（CDP）、Skill 和动态 MCP**，最直接的引擎就是原生 **AgentDock v1.2.0**（`http://127.0.0.1:8765/mcp`）。
-- 本仓库不做重复造轮子，而是围绕原生 `AgentDock` 提供两块轻量组件：
-  1. **`extension/`（Chrome Manifest V3 扩展）**：专为没有原生 MCP 入口的 **Google AI Studio (`aistudio.google.com`)** 以及未开放 `/devmode` 地区的 **Gemini 网页版 (`gemini.google.com`)** 设计，后台 Service Worker 直接走 `http://127.0.0.1:8765/mcp`（绕过页面 CORS，无需额外部署代理），将网页聊天窗口直接变成实时操控本机的 Agent！
-  2. **`gateway/`（可选 · 零 Docker Cloudflare Worker 网关）**：为需要公网 HTTPS 原生 MCP 接入的 **ChatGPT + Gemini Web (`gemini.google.com/devmode`)** 提供完整 OAuth 2.1 + PKCE + DCR + **持久刷新令牌 & 60 秒在途 Access Token 宽限**（针对 Gemini Web 高频并发刷新导致旧版 AgentDock 掉授权的问题，见 `uvwt/agentdock#272`）+ Gemini Schema 自动清洗，并直连本机 `127.0.0.1:8765/mcp`（**零 Docker**）。
+| 路径 | 作用 | 是否需要 Docker |
+| :--- | :--- | :---: |
+| `extension/` | **Chrome MV3 扩展**：专为无原生 MCP 的 Google AI Studio（及未开放原生 MCP 地区的 Gemini 网页版）设计，Service Worker 直连 `http://127.0.0.1:8765/mcp` | 否 |
+| `gateway/google-oauth-compat.mjs` | **本地 Google OAuth 持久化刷新兼容代理**（零依赖 Node.js >=20）：拦截 Google 客户端签发持久化 `refresh_token` + 15 分钟缓存 + 并发合并 + 60 秒旧 Token 宽限 + 401 自愈 + RFC 9728 根发现别名 + AES-256-GCM 密文落盘；ChatGPT 流量 100% 原样透传 | 否 |
+| `gateway/worker.mjs` + `gateway/local-bridge.mjs` | **可选 · Cloudflare Worker OAuth 2.1 网关**：自建公网 HTTPS MCP 入口（支持超长 Gemini `state`、CORS、持久刷新与自动 Schema 清洗） | 否 |
 
 ---
 
 ## 快速上手
 
-### 1. Google AI Studio & Gemini 网页版：加载 Chrome 扩展（30 秒搞定）
+### 前置条件
 
-1. 确保本机 `AgentDock v1.2.0` 正在运行（访问 `http://127.0.0.1:8765/healthz` 返回 `{"ok":true,"version":"1.2.0"}`）。
-2. 在 Chrome 打开 `chrome://extensions/` → 右上角开启 **开发者模式** → 点击 **加载已解压的扩展程序** → 选择本仓库的 `extension/` 目录。
-3. 点击 Chrome 右上角 **AgentDock Universal Bridge** 扩展图标：
-   - MCP 地址保持 `http://127.0.0.1:8765/mcp`
-   - 粘贴 **AgentDock Windows 控制面板** 中的 **Bearer Token**（仅保存在本机 `chrome.storage.local`，不会外传，且页面 JS 无法读取）
+1. 本机已安装并运行原生 [**AgentDock v1.2.0+**](https://github.com/uvwt/agentdock)（访问 `http://127.0.0.1:8765/healthz` 返回 `{"ok":true,"version":"1.2.0"}`）。
+2. 如需运行本地 OAuth 兼容代理或单元测试，需要 **Node.js >= 20**（零第三方依赖）。
+
+---
+
+### 场景 1：Google AI Studio 操控本机（Chrome 扩展 · 30 秒搞定）
+
+1. **获取扩展**：
+   - 方式 A（最简单）：前往本仓库 [**Releases**](https://github.com/HiiragiNemu/agentdock-universal-bridge/releases) 下载最新 `agentdock-universal-bridge-extension-v*.zip` 并解压；
+   - 方式 B（源码）：`git clone https://github.com/HiiragiNemu/agentdock-universal-bridge.git` 并使用其中的 `extension/` 目录。
+2. 在 Chrome 打开 `chrome://extensions/` → 右上角开启 **开发者模式** → 点击 **加载已解压的扩展程序** → 选择解压后的扩展目录。
+3. 点击浏览器右上角 **AgentDock Universal Bridge** 图标：
+   - MCP 地址保持默认 `http://127.0.0.1:8765/mcp`
+   - 粘贴 **AgentDock 控制面板** 中的 **Bearer Token**（仅保存在本地 `chrome.storage.local`，页面 JS 无法读取）
    - 点击 **保存并测试连接**，看到绿色 `v1.2.0 · XX 工具` 即成功。
-4. 打开 **Google AI Studio (`https://aistudio.google.com`)** 或 **Gemini (`https://gemini.google.com`)**，右下角会出现 **`AgentDock`** 悬浮面板：
-   - **方式 A（推荐，AI Studio 和 Gemini 网页版通用）**：点 **「📋 注入控制提示词」** 发送，之后直接让模型干活（如「查看我的桌面目录并运行 `git status`」）。当模型输出 ```` ```agentdock-tool ... ``` ```` 代码块时，点击 **「执行并回传结果」**（或勾选 **自动执行循环** 实现全自动多步操作，自带步数上限与紧急停止按钮）。
-   - **方式 B（AI Studio 原生 Function Calling）**：点击 **「🧩 复制函数 JSON」** → 在 AI Studio 右侧打开 **Function calling → Edit** 粘贴保存；模型触发 Function Call 时，扩展会自动检测并支持一键/自动执行本机 AgentDock 工具并回填 `Function response`。
+4. 打开 `https://aistudio.google.com`：
+   - **原生 Function Calling 模式（推荐）**：
+     1. 右侧面板先关闭 **`Grounding with Google Search`**（与 Function calling 互斥）；
+     2. 打开 **`Function calling`** → 点击 **`Edit`** → 切到 **`Code Editor`**；
+     3. 在右下角 `AgentDock` 悬浮面板点击 **「🧩 复制函数 JSON」**（已自动清洗为 Gemini 兼容 Schema），粘贴并保存；
+     4. 直接给模型下达任务（如「读取桌面目录并查看本机硬件信息」），模型触发 Function Call 时右下角面板会自动检测，可一键执行或勾选 **「自动执行循环」** 自动回填并发送 `Function response`。
+   - **通用工具协议模式**：也可直接点 **「📋 注入控制提示词」**，通过 ```` ```agentdock-tool ... ``` ```` 代码块驱动本机工具。
 
-### 2. Gemini 网页版原生 MCP（`gemini.google.com/devmode`）
+---
 
-如果你的个人 Google 账号已开放 Connected Apps / Developer Mode（开启活动记录、支持地区）：
-1. 访问 `https://gemini.google.com/devmode`（或设置 → Connected Apps / Gemini Apps Developer Mode）。
-2. 点击 **+ Create new** → 填入你现有的 AgentDock 公网地址 `https://<your-agentdock-domain>/mcp`。
-3. 跳转授权页后输入你的 AgentDock OAuth 密码即可直接原生调用本机全部 Windows 工具（**无需 Docker**）。
-4. 若在高频对话中遇到反复要求重新授权（Gemini Web 并发刷新竞态，`uvwt/agentdock#272`），可升级至包含 PR `#275` 的下一个 AgentDock 正式版，或部署本仓库 `gateway/` 零 Docker 持久刷新网关。
+### 场景 2：Gemini 网页版原生 MCP（防掉授权持久连接）
 
-### 3. ChatGPT 网页版
+#### 1. 解锁并接入原生自定义 MCP
 
-AgentDock 升级到 `v1.2.0` 后，在 ChatGPT 的 **设置 → 插件 → AgentDock 本机** 中点击 **刷新**，然后**新开一个对话**即可加载精简后的 `v1.2.0` 工具 Schema。
+1. Gemini 的自定义连接器与开发者模式目前依赖支持的地区与英文界面（例如美区出口访问 `https://gemini.google.com/customize/connectors?hl=en` 与 `https://gemini.google.com/devmode?hl=en`）。
+2. 在 `customize/connectors?hl=en` 点击 **`+ Create custom app`**（或在 `devmode?hl=en` 点击 **`+ Create new`**），填入你的 AgentDock 公网 MCP 地址 `https://<your-agentdock-domain>/mcp`。
+3. 建议提前复制好 AgentDock 的 **OAuth 密码**，点击 **`Connect`** 后在 1 分钟内完成授权（避免 Google OAuth session token 过期）。
+4. 对话中输入 `@` 并从下拉菜单**点击选中**你创建的连接器胶囊，即可直接原生调用本机全部工具。
+
+#### 2. 防止隔天 / 并发刷新导致掉授权（`uvwt/agentdock#272`）
+
+Google 后台经常会在几十秒内对同一个刷新令牌发起重复或并发刷新，触发 AgentDock `v1.2.0` 的严格轮换保护并直接吊销授权（`revoked: true`）。
+
+可以在你的公网隧道（如 `connector` / 反向代理）与本机 AgentDock（`127.0.0.1:8765`）之间插入本仓库提供的零依赖本地兼容代理 **`gateway/google-oauth-compat.mjs`**：
+
+```bash
+# 生成 32 字节随机加密密钥（用于本地 AES-256-GCM 密文落盘）
+export GOOGLE_OAUTH_ENCRYPTION_KEY=$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")
+export GOOGLE_OAUTH_STATE_FILE="./google-oauth-vault.enc.json"
+
+# 默认监听 127.0.0.1:8766，上游转发到 AgentDock 127.0.0.1:8765
+npm run google-compat
+```
+
+然后将你的公网连接器本地转发目标从 `127.0.0.1:8765` 指向 `127.0.0.1:8766`（或直接在 Node 连接器内 `import { createGoogleOAuthCompatProxy } from './google-oauth-compat.mjs'` 嵌入启动）。
+
+- **工作原理**：
+  - 仅对 `redirect_uri` 属于 `oauth-redirect*.googleusercontent.com` 的 Google OAuth 客户端生效，**ChatGPT 及其他客户端 100% 原样流式透传**；
+  - 无需提供 AgentDock OAuth 密码或管理员 Bearer Token（登录仍直接走 AgentDock 原生 `/oauth/authorize`）；
+  - 向 Google 签发稳定的持久化刷新令牌（`adgpr_*`）：15 分钟内重复刷新直接复用有效 `access_token`，过期并发刷新通过异步互斥锁合并为单次上游轮换，旧 `access_token` 享有 60 秒 `/mcp` 在途宽限，且支持 `401` 自愈与 `/.well-known/oauth-protected-resource` 根路径兼容。
+
+查看全部环境变量：
+
+```bash
+node gateway/google-oauth-compat.mjs --help
+```
+
+---
+
+### 场景 3：可选 · 自建零 Docker Cloudflare Worker 网关
+
+如果你还没有公网 HTTPS 入口，可以直接部署 `gateway/worker.mjs`（参考 `gateway/wrangler.jsonc.example`），再在本机运行：
+
+```bash
+GATEWAY_ORIGIN="https://your-gateway.workers.dev" \
+BRIDGE_TOKEN="your-shared-bridge-secret" \
+AGENTDOCK_AUTH_TOKEN="your-agentdock-bearer-token" \
+npm run bridge
+```
+
+---
+
+### 场景 4：ChatGPT 网页版
+
+本机升级到 AgentDock `v1.2.0` 后，在 ChatGPT 的插件设置页点 **刷新**，新开对话即可使用新版工具 Schema；如已启用 `google-oauth-compat.mjs`，ChatGPT 流量完全不受影响。
 
 ---
 
 ## 本地测试
 
+零外部依赖，直接运行全部单元测试（覆盖 Schema 清洗、MCP Streamable HTTP、Cloudflare Worker 网关与 Google 持久化刷新防吊销兼容代理）：
+
 ```bash
 npm test
 ```
 
+---
+
 ## 安全说明
 
-- 扩展后台严格限制仅可直连回环地址（`127.0.0.1` / `localhost` / `[::1]`）。
-- Bearer Token 仅存储于 `chrome.storage.local` 且仅在 Service Worker 内使用，内容脚本（网页环境）无法读取 Token。
-- 默认关闭自动执行循环（`autoRun: false`），确认流程无误后可在悬浮面板按需开启，并随时通过「紧急停止」中止。
-- 请勿在仓库、公开截图或 Issue 中暴露真实域名、Bearer Token 或 OAuth 密码。
+- Chrome 扩展后台严格限制仅允许直连回环地址（`127.0.0.1` / `localhost` / `[::1]`），禁止外发到任意远程主机。
+- Bearer Token 仅存储在 `chrome.storage.local` 且只在 MV3 Service Worker 内使用，网页脚本无法读取。
+- 扩展默认关闭自动执行循环（`autoRun: false`），开启时自带单轮步数上限与「紧急停止」按钮。
+- `google-oauth-compat.mjs` 的本地持久化令牌库采用 **AES-256-GCM** 加密落盘，密钥建议通过系统密钥链 / Windows DPAPI 注入内存并立即清除环境变量。
+- 请勿在仓库、公开截图或 Issue 中暴露个人公网域名、Bearer Token 或 OAuth 密码。
+
+## License
+
+[MIT](./LICENSE)

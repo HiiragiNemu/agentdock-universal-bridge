@@ -4,7 +4,11 @@ wrangler.jsonc
 .env
 .env.*
 *.dpapi
+*.enc.json
+*.corrupt-*
 *.pem
 *.key
 *.log
+dist/
+*.zip
 .DS_Store
