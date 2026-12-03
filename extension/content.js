@@ -78,7 +78,16 @@
       const stopBtn = document.querySelector(
         'button[aria-label*="Stop" i], button[aria-label*="停止" i], ms-run-button button.stoppable'
       );
-      return Boolean(stopBtn && isVisible(stopBtn) && !stopBtn.disabled);
+      if (stopBtn && isVisible(stopBtn) && !stopBtn.disabled) return true;
+      const spinEl = document.querySelector('ms-run-button .spin');
+      if (spinEl && isVisible(spinEl)) return true;
+      const runBtns = document.querySelectorAll('ms-run-button button');
+      for (const btn of runBtns) {
+        if (isVisible(btn) && !btn.disabled && /\bstop\b|停止/i.test(btn.textContent || '')) {
+          return true;
+        }
+      }
+      return false;
     }
     const stopBtn = document.querySelector(
       'button[aria-label*="Stop" i], button[aria-label*="停止" i], .stop-icon'
@@ -128,16 +137,23 @@
     if (el.tagName === 'TEXTAREA' || el.tagName === 'INPUT') {
       const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+      // Avoid document.execCommand('insertText') on multi-line or large payloads: Blink splits on \n and fires thousands of synchronous reflows.
       let usedExec = false;
-      try {
-        el.select();
-        usedExec = document.execCommand('insertText', false, text) && el.value === text;
-      } catch {}
+      if (!text.includes('\n') && text.length <= 512) {
+        try {
+          el.select();
+          usedExec = document.execCommand('insertText', false, text) && el.value === text;
+        } catch {}
+      }
       if (!usedExec) {
         if (setter) setter.call(el, text);
         else el.value = text;
       }
-      el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: text }));
+      try {
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: text }));
+      } catch {
+        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      }
       el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
       el.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, composed: true, key: ' ' }));
       return true;
@@ -164,16 +180,19 @@
   function clickSendButton() {
     if (SITE === 'aistudio') {
       const selectors = [
-        'ms-run-button button:not([disabled])',
+        'ms-run-button button:not([disabled]):not(.showing-add)',
         'button[aria-label="Run" i]:not([disabled])',
-        'button[aria-label*="Run" i]:not([disabled])',
-        'button.run-button:not([disabled])',
+        'button[aria-label*="Run" i]:not([disabled]):not(.showing-add)',
+        'button.run-button:not([disabled]):not(.showing-add)',
       ];
       for (const sel of selectors) {
-        const btn = document.querySelector(sel);
-        if (btn && isVisible(btn)) {
-          btn.click();
-          return true;
+        const candidates = document.querySelectorAll(sel);
+        for (const btn of candidates) {
+          const label = (btn.textContent || '').trim();
+          if (isVisible(btn) && !/^\s*add\b/i.test(label)) {
+            btn.click();
+            return true;
+          }
         }
       }
       const input = findPromptInput();
@@ -299,13 +318,13 @@
       for (const box of fnContainers) {
         if (isInsideUserTurn(box)) continue;
         const responseInput = box.querySelector(
-          'form.input-form input[aria-label*="function response" i], form.input-form input[placeholder*="function response" i], form.input-form input[type="text"], form.input-form textarea'
+          '.function-response-input input, form.input-form input[aria-label*="function response" i], form.input-form input[placeholder*="function response" i], form.input-form input[type="text"], form.input-form textarea'
         );
         if (!responseInput || !isVisible(responseInput)) continue;
         const currentVal = (responseInput.value ?? responseInput.textContent ?? '').trim();
         if (currentVal && currentVal !== '{}' && currentVal !== '{\n}') continue;
 
-        const titleEl = box.querySelector('mat-panel-title .title-text, .mat-expansion-panel-header-title .title-text, .title-text');
+        const titleEl = box.querySelector('ms-code-block .title-text, mat-panel-title .title-text, .mat-expansion-panel-header-title .title-text, .title-text');
         let toolName = (titleEl?.textContent || '').trim();
         if (!toolName) {
           const text = box.textContent || '';
@@ -315,7 +334,7 @@
         if (!toolName || PLACEHOLDER_TOOLS.has(toolName)) continue;
 
         let args = {};
-        const argsCodeEl = box.querySelector('.mat-expansion-panel-body pre code, pre code');
+        const argsCodeEl = box.querySelector('ms-code-block pre code, .mat-expansion-panel-body pre code, pre code, ms-code-block code');
         const argsRaw = (argsCodeEl?.textContent || '').trim();
         if (argsRaw) {
           try {
@@ -386,6 +405,8 @@
         const payload = JSON.stringify(payloadObj);
         setInputValue(item.responseInput, payload);
         if (state.autoSubmit) {
+          // ms-function-call-chunk pipes responseControl.valueChanges through debounceTime(300) before enabling submit.
+          // Wait 380ms first, and do NOT spam input events every 150ms (which would reset debounceTime(300)).
           const trySubmitFnCard = attempt => {
             const form = item.container?.querySelector('form.input-form') || item.container;
             const submitBtn =
@@ -395,15 +416,16 @@
               submitBtn.click();
               return;
             }
-            if (attempt < 8) {
-              // Give Angular ReactiveForms time to mark the control dirty/valid before enabling submit
-              try {
-                item.responseInput.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText' }));
-              } catch {}
-              setTimeout(() => trySubmitFnCard(attempt + 1), 150);
+            if (attempt === 5 && document.contains(item.responseInput)) {
+              setInputValue(item.responseInput, payload);
+              setTimeout(() => trySubmitFnCard(attempt + 1), 380);
+              return;
+            }
+            if (attempt < 10) {
+              setTimeout(() => trySubmitFnCard(attempt + 1), 180);
             }
           };
-          setTimeout(() => trySubmitFnCard(0), 200);
+          setTimeout(() => trySubmitFnCard(0), 380);
         }
       } else {
         const replyBlock = results
@@ -538,99 +560,98 @@
   async function writeAngularTextarea(ta, text) {
     if (!ta) return { ok: false, wasReadonly: true, dirty: false, len: 0 };
 
-    // 1. Trigger Angular <ms-text-editor> focus lifecycle FIRST so Angular itself removes `readonly`!
-    const triggerFocus = () => {
+    // 1. Click & focus <ms-text-editor> <textarea> so Angular sets sja/Aja=true and removes `readonly`
+    const unlockAndFocus = () => {
       try { ta.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })); } catch {}
       try { ta.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true })); } catch {}
       try { ta.click(); } catch {}
       try { ta.focus(); } catch {}
-      try { ta.dispatchEvent(new FocusEvent('focus', { bubbles: true })); } catch {}
-      try { ta.dispatchEvent(new FocusEvent('focusin', { bubbles: true })); } catch {}
     };
 
-    triggerFocus();
+    unlockAndFocus();
     const unlocked = await waitForCondition(
       () => !ta.readOnly && !ta.hasAttribute('readonly'),
-      1600,
-      50
+      1200,
+      40
     );
     const wasReadonly = !unlocked;
     if (wasReadonly) {
       ta.readOnly = false;
       ta.removeAttribute('readonly');
     }
-    await sleepMs(80);
 
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
     const isAccepted = () =>
       ta.value.trim().startsWith('[') &&
-      Math.abs(ta.value.length - text.length) <= Math.max(64, Math.floor(text.length * 0.05)) &&
-      !ta.classList.contains('ng-pristine');
+      Math.abs(ta.value.length - text.length) <= 64;
 
-    // Strategy 1: Native browser editor command (fires real Blink beforeinput/input pipeline)
+    // Strategy 1 (Primary): Native prototype value setter + ONE single InputEvent('input').
+    // Never call document.execCommand('insertText') on multi-line JSON (~900 lines), which splits on \n
+    // and fires ~1,800 synchronous `input` + `cdkTextareaAutosize` layout reflows!
+    unlockAndFocus();
+    if (setter) setter.call(ta, text);
+    else ta.value = text;
     try {
-      ta.focus();
-      ta.select();
-      document.execCommand('insertText', false, text);
-    } catch {}
+      ta.dispatchEvent(
+        new InputEvent('input', {
+          bubbles: true,
+          composed: true,
+          inputType: 'insertFromPaste',
+          data: text,
+        })
+      );
+    } catch {
+      ta.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    }
+    ta.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+
+    // Wait 2+ animation frames to ensure Angular [ngModel] & ms-text-editor signal (xHa) reconciled cleanly
     await sleepMs(160);
 
-    // Strategy 2: Native prototype setter + beforeinput/input/change chain
-    if (!isAccepted()) {
-      ta.focus();
-      if (setter) setter.call(ta, text);
-      else ta.value = text;
-      try {
-        ta.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, composed: true, inputType: 'insertText', data: text }));
-      } catch {}
-      try {
-        ta.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: text }));
-      } catch {
-        ta.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-      }
-      ta.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
-      ta.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, composed: true, key: ' ' }));
-      await sleepMs(160);
-    }
-
-    // Strategy 3: Synthetic ClipboardEvent('paste') fallback
+    // Strategy 2 (Fallback): Synthetic ClipboardEvent('paste') + setter + Event('input')
     if (!isAccepted()) {
       try {
-        ta.focus();
-        ta.select();
+        unlockAndFocus();
         const dt = new DataTransfer();
         dt.setData('text/plain', text);
         ta.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
         if (ta.value !== text) {
           if (setter) setter.call(ta, text);
           else ta.value = text;
-          ta.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
         }
+        ta.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        ta.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
       } catch {}
       await sleepMs(160);
     }
 
     return {
-      ok: ta.value.trim().startsWith('['),
+      ok: isAccepted(),
       wasReadonly,
-      dirty: ta.classList.contains('ng-dirty') || !ta.classList.contains('ng-pristine'),
+      dirty: ta.classList.contains('ng-dirty'),
       len: ta.value.length,
     };
   }
 
-  async function selectDialogTab(dialog, regex) {
-    const tabs = [...dialog.querySelectorAll('div[role="tablist"] button[role="tab"], button[role="tab"]')];
-    const target = tabs.find(b => regex.test(b.textContent || ''));
-    if (target && target.getAttribute('aria-selected') !== 'true') {
-      target.click();
-      await sleepMs(260);
-      return true;
-    }
-    return Boolean(target);
+  function isCodeEditorTabActive(dialog) {
+    const codePanel = dialog?.querySelector('ms-tab[label="Code Editor"] [role="tabpanel"]');
+    if (codePanel) return !codePanel.hidden;
+    const tabs = [...(dialog?.querySelectorAll('div[role="tablist"] button[role="tab"], button[role="tab"]') || [])];
+    const codeTab = tabs.find(b => /code\s*editor/i.test(b.textContent || ''));
+    return Boolean(codeTab && codeTab.getAttribute('aria-selected') === 'true');
   }
 
   async function ensureCodeEditorTab(dialog) {
-    await selectDialogTab(dialog, /code\s*editor/i);
+    if (!dialog || isCodeEditorTabActive(dialog)) return true;
+    const tabs = [...dialog.querySelectorAll('div[role="tablist"] button[role="tab"], button[role="tab"]')];
+    const codeTab = tabs.find(b => /code\s*editor/i.test(b.textContent || ''));
+    if (codeTab) {
+      codeTab.click();
+      await waitForCondition(() => isCodeEditorTabActive(dialog), 1200, 50);
+      await sleepMs(120);
+      return isCodeEditorTabActive(dialog);
+    }
+    return false;
   }
 
   async function mountAiStudioTools({ enableAutoRun = true, isAuto = false } = {}) {
@@ -698,50 +719,71 @@
         throw new Error('Function calling 的 Edit 按钮未启用');
       }
 
-      // 3. Open Edit Function Declarations modal
+      // 3. Force AI Studio's Function Declarations dialog to construct directly on Tab 0 ("Code Editor")!
+      // By default AI Studio uses "1" ("Visual Editor"), which hides <textarea> on open and overwrites text on Save!
+      try {
+        window.localStorage.setItem('makersuite-function-declarations-editor-preference', '0');
+      } catch {}
+
       editBtn.click();
       const dialog = await waitForCondition(
         () => document.querySelector('ms-edit-function-declarations-dialog'),
         3500,
-        100
+        80
       );
       if (!dialog) {
         throw new Error('未能打开 Function declarations 编辑弹窗');
       }
 
-      // 4. Ensure Code Editor tab is active
+      // Wait for MatDialog open animation, FocusTrap, and NgModel initial async writeValue microtask to settle
+      await sleepMs(260);
       await ensureCodeEditorTab(dialog);
 
-      // 5. Find Code Editor <textarea> and focus it so Angular <ms-text-editor> removes `readonly`
-      const editorTextarea = await waitForCondition(() => findCodeEditorTextarea(dialog), 2500, 100);
+      // 4. Find Code Editor <textarea>
+      const editorTextarea = await waitForCondition(() => findCodeEditorTextarea(dialog), 2500, 80);
       if (!editorTextarea) {
         throw new Error('未找到 Code Editor 输入框');
       }
 
+      // On automatic check: if Code Editor ALREADY contains valid persisted tools, keep them without overwriting!
+      if (isAuto) {
+        const existingRaw = (editorTextarea.value || '').trim();
+        if (existingRaw.startsWith('[')) {
+          try {
+            const existingParsed = JSON.parse(existingRaw);
+            if (Array.isArray(existingParsed) && existingParsed.length > 0) {
+              const closeExisting = dialog.querySelector('button[aria-label="close"][matdialogclose], button[aria-label="close"]');
+              if (closeExisting) closeExisting.click();
+              await waitForCondition(() => !document.querySelector('ms-edit-function-declarations-dialog'), 2000, 80);
+              if (enableAutoRun && !state.autoRun) {
+                state.autoRun = true;
+                state.halted = false;
+                state.autoSteps = 0;
+                await sendBg({ type: 'SET_AUTO_RUN', autoRun: true }).catch(() => {});
+              }
+              state.lastMountError = '';
+              state.aiStudioVerifiedCount = existingParsed.length;
+              state.aiStudioFnActive = true;
+              state.statusText = `AI Studio 已就绪！检测到已挂载 ${existingParsed.length} 个本机工具${state.autoRun ? '并开启自动执行' : ''}。`;
+              return true;
+            }
+          } catch {}
+        }
+      }
+
+      // 5. Write declarations into Code Editor and STAY on Code Editor (never switch to Visual Editor before Save!)
       const writeDiag = await writeAngularTextarea(editorTextarea, fnRes.json);
       if (!writeDiag.ok) {
         throw new Error(`未能写入 Code Editor (ro=${writeDiag.wasReadonly}, dirty=${writeDiag.dirty}, len=${writeDiag.len})`);
       }
 
-      // Switch to Visual Editor briefly if available to commit textarea blur & confirm Angular parsed our declarations
-      let visualInputCount = -1;
-      const hasVisualTab = await selectDialogTab(dialog, /visual\s*editor/i);
-      if (hasVisualTab) {
-        await waitForCondition(
-          () => dialog.querySelectorAll('ms-tab[label="Visual Editor"] input').length > 0,
-          700,
-          80
-        );
-        visualInputCount = dialog.querySelectorAll('ms-tab[label="Visual Editor"] input').length;
-      }
-
-      // 6. Click Save — note AI Studio validates ONLY on Save click and renders <div class="error"> on failure
+      // 6. Click Save directly while Code Editor (tab index 0) is active
       const saveBtn = await waitForCondition(() => {
         const btn = dialog.querySelector(
           'button[aria-label="Save the current function declarations"], mat-dialog-actions button.ms-button-primary, mat-dialog-actions button[type="submit"]'
         );
         return btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true' ? btn : null;
-      }, 2500, 100);
+      }, 2500, 80);
       if (!saveBtn) {
         throw new Error('未找到可用的 Save 按钮');
       }
@@ -754,30 +796,35 @@
         const errText = (errEl?.textContent || '').trim();
         if (errText && isVisible(errEl)) return { closed: false, error: errText };
         return null;
-      }, 3500, 100);
+      }, 4000, 80);
 
       if (!saveOutcome || !saveOutcome.closed) {
         const errMsg = saveOutcome?.error || '点击 Save 后弹窗未关闭（可能存在 Schema 校验错误）';
+        const cancelBtn = document.querySelector('ms-edit-function-declarations-dialog button[aria-label="close"]');
+        if (cancelBtn) cancelBtn.click();
         throw new Error(`AI Studio 拒绝保存工具声明：${errMsg}`);
       }
 
-      // 7. Mandatory post-save persistence verification (wait up to 1.5s for Angular ngModel async hydration!)
-      await sleepMs(260);
+      // 7. Mandatory post-save persistence verification on Code Editor (without touching Visual Editor!)
+      await sleepMs(300);
       let persistedCount = 0;
       const verifyEditBtn = getAiStudioToolControls().editBtn;
       if (verifyEditBtn && !verifyEditBtn.disabled && verifyEditBtn.getAttribute('aria-disabled') !== 'true') {
+        try {
+          window.localStorage.setItem('makersuite-function-declarations-editor-preference', '0');
+        } catch {}
         verifyEditBtn.click();
         const vDialog = await waitForCondition(
           () => document.querySelector('ms-edit-function-declarations-dialog'),
           2500,
-          100
+          80
         );
         if (vDialog) {
           await ensureCodeEditorTab(vDialog);
           const vTa = await waitForCondition(() => {
             const ta = findCodeEditorTextarea(vDialog);
             return ta && ta.value.trim().startsWith('[') ? ta : null;
-          }, 1500, 80);
+          }, 2200, 80);
           const rawSaved = (vTa?.value || '').trim();
           if (rawSaved.startsWith('[')) {
             try {
@@ -785,15 +832,9 @@
               if (Array.isArray(parsed)) persistedCount = parsed.length;
             } catch {}
           }
-          // Fallback verify via Visual Editor tab if Code Editor ngModel hasn't hydrated text yet
-          if (persistedCount === 0 && await selectDialogTab(vDialog, /visual\s*editor/i)) {
-            await sleepMs(250);
-            const nameInputs = vDialog.querySelectorAll('ms-tab[label="Visual Editor"] input[aria-label*="Function name" i], ms-tab[label="Visual Editor"] input');
-            if (nameInputs.length > 0) persistedCount = Math.max(1, Math.floor(nameInputs.length / 3));
-          }
           const closeBtn = vDialog.querySelector('button[aria-label="close"][matdialogclose], button[aria-label="close"]');
           if (closeBtn) closeBtn.click();
-          await waitForCondition(() => !document.querySelector('ms-edit-function-declarations-dialog'), 2000, 100);
+          await waitForCondition(() => !document.querySelector('ms-edit-function-declarations-dialog'), 2000, 80);
         }
       }
 
@@ -801,7 +842,7 @@
         try { await navigator.clipboard.writeText(fnRes.json); } catch {}
         state.aiStudioVerifiedCount = 0;
         throw new Error(
-          `保存后复核发现 Code Editor 为空（ro=${writeDiag.wasReadonly}, dirty=${writeDiag.dirty}, vis=${visualInputCount}, len=${writeDiag.len}）。已将 JSON 复制到剪贴板，请手动点右侧 Edit → Ctrl+V → Save。`
+          `保存后复核发现 Code Editor 为空（ro=${writeDiag.wasReadonly}, dirty=${writeDiag.dirty}, len=${writeDiag.len}）。已将 JSON 复制到剪贴板，请手动点右侧 Edit → Ctrl+V → Save。`
         );
       }
 
@@ -836,7 +877,7 @@
     if (SITE !== 'aistudio') return;
     if (!state.autoAttachAiStudio || !state.connected || !state.hasToken || state.toolCount === 0) return;
     if (state.mounting || state.busy) return;
-    if (isAiStudioFunctionCallingActive()) {
+    if (isAiStudioFunctionCallingActive() && state.aiStudioVerifiedCount > 0) {
       state.aiStudioFnActive = true;
       return;
     }
@@ -963,7 +1004,9 @@
   }
 
   function renderHud() {
-    const aiReady = SITE !== 'aistudio' || (state.aiStudioFnActive && !state.lastMountError);
+    const aiReady =
+      SITE !== 'aistudio' ||
+      (state.aiStudioFnActive && state.aiStudioVerifiedCount > 0 && !state.lastMountError);
     const dotClass = !state.connected || state.lastMountError
       ? 'err'
       : !state.hasToken || state.toolCount === 0 || !aiReady
@@ -971,7 +1014,12 @@
         : 'ok';
 
     if (!state.expanded) {
-      const needMount = SITE === 'aistudio' && state.connected && state.hasToken && state.toolCount > 0 && (!state.aiStudioFnActive || Boolean(state.lastMountError));
+      const needMount =
+        SITE === 'aistudio' &&
+        state.connected &&
+        state.hasToken &&
+        state.toolCount > 0 &&
+        (!state.aiStudioFnActive || state.aiStudioVerifiedCount === 0 || Boolean(state.lastMountError));
       const pillLabel = !state.connected
         ? 'AgentDock 离线'
         : state.lastMountError
@@ -979,7 +1027,7 @@
           : needMount
             ? `AgentDock v${esc(state.version)} · 未挂载`
             : SITE === 'aistudio' && state.aiStudioFnActive
-              ? `AgentDock 已就绪 (${state.aiStudioVerifiedCount || state.selectedToolCount || state.toolCount})`
+              ? `AgentDock 已就绪 (${state.aiStudioVerifiedCount})`
               : `AgentDock ${state.version ? `v${esc(state.version)}` : ''}`;
 
       rootEl.innerHTML = `
@@ -1047,7 +1095,7 @@
              ${
                state.mounting
                  ? '⏳ 正在自动配置 AI Studio...'
-                 : state.aiStudioFnActive
+                 : state.aiStudioFnActive && state.aiStudioVerifiedCount > 0
                    ? `🔄 重新挂载 ${state.selectedToolCount || state.toolCount} 个工具到本页 AI Studio`
                    : `⚡ 一键接入本页 AI Studio（自动挂载 ${state.selectedToolCount || state.toolCount} 工具 + 开自动执行）`
              }
@@ -1125,6 +1173,33 @@
     });
     shadow.getElementById('injectPromptBtn')?.addEventListener('click', async () => {
       try {
+        if (SITE === 'aistudio' && state.connected && state.hasToken && state.toolCount > 0) {
+          if (!state.aiStudioFnActive || state.aiStudioVerifiedCount === 0) {
+            const mounted = await mountAiStudioTools({ enableAutoRun: true, isAuto: false });
+            if (!mounted) return;
+          }
+          const nativeSysInstruction =
+            'You are connected to the user\'s native Windows PC via AgentDock Function Calling tools (no Docker/Linux isolation; default runtime="windows"). Whenever the user asks about their computer, hardware, files, directories, git repos, or commands, directly invoke the declared Function Calling tools (e.g., agentdock_context, exec_command, list_dir, read_file, search_text, file_edit) and answer from the real returned outputs.';
+          const sysTa = document.querySelector(
+            'ms-system-instructions textarea, textarea[aria-label*="System instructions" i]'
+          );
+          if (sysTa && isVisible(sysTa) && !(sysTa.value || '').trim()) {
+            setInputValue(sysTa, nativeSysInstruction);
+          }
+          const inp = findPromptInput();
+          const curVal = (inp?.value ?? inp?.textContent ?? '').trim();
+          const nativeTestPrompt = '测试你能否连接我的本地计算机：请直接调用已挂载的 Function Calling 本机工具（如 agentdock_context 和 exec_command），读取并输出我的 Windows 计算机配置。';
+          if (inp && (!curVal || curVal.includes('【本机协作格式约定】'))) {
+            setInputValue(inp, nativeTestPrompt);
+            state.statusText = `AI Studio 原生 Function Calling 已挂载（${state.aiStudioVerifiedCount} 个工具）！已填入测试提问，请点输入框右侧 Run（或按 Ctrl+Enter，注意不要点 Add）。`;
+          } else {
+            await navigator.clipboard.writeText(nativeSysInstruction);
+            state.statusText = `AI Studio 原生 Function Calling 已就绪（${state.aiStudioVerifiedCount} 个工具），无需代码块中转，直接提问并按 Ctrl+Enter 即可！（系统指令已复制到剪贴板）`;
+          }
+          renderHud();
+          return;
+        }
+
         const res = await sendBg({ type: 'GET_SYSTEM_PROMPT' });
         const inp = findPromptInput();
         if (inp && setInputValue(inp, res.prompt)) {
