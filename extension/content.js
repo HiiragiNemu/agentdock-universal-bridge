@@ -535,47 +535,102 @@
     return null;
   }
 
-  function writeAngularTextarea(ta, text) {
-    if (!ta) return false;
-    ta.click();
-    ta.focus();
-    const hadReadonly = ta.readOnly || ta.hasAttribute('readonly');
-    if (hadReadonly) {
+  async function writeAngularTextarea(ta, text) {
+    if (!ta) return { ok: false, wasReadonly: true, dirty: false, len: 0 };
+
+    // 1. Trigger Angular <ms-text-editor> focus lifecycle FIRST so Angular itself removes `readonly`!
+    const triggerFocus = () => {
+      try { ta.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })); } catch {}
+      try { ta.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true })); } catch {}
+      try { ta.click(); } catch {}
+      try { ta.focus(); } catch {}
+      try { ta.dispatchEvent(new FocusEvent('focus', { bubbles: true })); } catch {}
+      try { ta.dispatchEvent(new FocusEvent('focusin', { bubbles: true })); } catch {}
+    };
+
+    triggerFocus();
+    const unlocked = await waitForCondition(
+      () => !ta.readOnly && !ta.hasAttribute('readonly'),
+      1600,
+      50
+    );
+    const wasReadonly = !unlocked;
+    if (wasReadonly) {
       ta.readOnly = false;
       ta.removeAttribute('readonly');
     }
-    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
-    if (setter) setter.call(ta, text);
-    else ta.value = text;
-    ta.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-    ta.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertFromPaste', data: null }));
-    ta.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+    await sleepMs(80);
 
-    // If Angular FormControl stayed ng-pristine, retry via execCommand select+insertText
-    if (ta.value !== text || ta.classList.contains('ng-pristine')) {
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    const isAccepted = () =>
+      ta.value.trim().startsWith('[') &&
+      Math.abs(ta.value.length - text.length) <= Math.max(64, Math.floor(text.length * 0.05)) &&
+      !ta.classList.contains('ng-pristine');
+
+    // Strategy 1: Native browser editor command (fires real Blink beforeinput/input pipeline)
+    try {
+      ta.focus();
+      ta.select();
+      document.execCommand('insertText', false, text);
+    } catch {}
+    await sleepMs(160);
+
+    // Strategy 2: Native prototype setter + beforeinput/input/change chain
+    if (!isAccepted()) {
+      ta.focus();
+      if (setter) setter.call(ta, text);
+      else ta.value = text;
+      try {
+        ta.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, composed: true, inputType: 'insertText', data: text }));
+      } catch {}
+      try {
+        ta.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: text }));
+      } catch {
+        ta.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      }
+      ta.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+      ta.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, composed: true, key: ' ' }));
+      await sleepMs(160);
+    }
+
+    // Strategy 3: Synthetic ClipboardEvent('paste') fallback
+    if (!isAccepted()) {
       try {
         ta.focus();
         ta.select();
-        document.execCommand('insertText', false, text);
+        const dt = new DataTransfer();
+        dt.setData('text/plain', text);
+        ta.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+        if (ta.value !== text) {
+          if (setter) setter.call(ta, text);
+          else ta.value = text;
+          ta.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        }
       } catch {}
-      if (ta.value !== text) {
-        if (setter) setter.call(ta, text);
-        else ta.value = text;
-      }
-      ta.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-      ta.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
+      await sleepMs(160);
     }
-    ta.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, composed: true, key: ' ' }));
-    return ta.value.trim().length > 0;
+
+    return {
+      ok: ta.value.trim().startsWith('['),
+      wasReadonly,
+      dirty: ta.classList.contains('ng-dirty') || !ta.classList.contains('ng-pristine'),
+      len: ta.value.length,
+    };
+  }
+
+  async function selectDialogTab(dialog, regex) {
+    const tabs = [...dialog.querySelectorAll('div[role="tablist"] button[role="tab"], button[role="tab"]')];
+    const target = tabs.find(b => regex.test(b.textContent || ''));
+    if (target && target.getAttribute('aria-selected') !== 'true') {
+      target.click();
+      await sleepMs(260);
+      return true;
+    }
+    return Boolean(target);
   }
 
   async function ensureCodeEditorTab(dialog) {
-    const tabs = [...dialog.querySelectorAll('div[role="tablist"] button[role="tab"], button[role="tab"]')];
-    const codeTab = tabs.find(b => /code\s*editor/i.test(b.textContent || ''));
-    if (codeTab && codeTab.getAttribute('aria-selected') !== 'true') {
-      codeTab.click();
-      await sleepMs(220);
-    }
+    await selectDialogTab(dialog, /code\s*editor/i);
   }
 
   async function mountAiStudioTools({ enableAutoRun = true, isAuto = false } = {}) {
@@ -657,21 +712,27 @@
       // 4. Ensure Code Editor tab is active
       await ensureCodeEditorTab(dialog);
 
-      // 5. Wait for Code Editor <textarea> to be visible AND free of transient readonly attribute
-      const editorTextarea =
-        (await waitForCondition(() => {
-          const ta = findCodeEditorTextarea(dialog);
-          return ta && !ta.readOnly && !ta.hasAttribute('readonly') ? ta : null;
-        }, 1800, 100)) ||
-        (await waitForCondition(() => findCodeEditorTextarea(dialog), 1500, 100));
+      // 5. Find Code Editor <textarea> and focus it so Angular <ms-text-editor> removes `readonly`
+      const editorTextarea = await waitForCondition(() => findCodeEditorTextarea(dialog), 2500, 100);
       if (!editorTextarea) {
         throw new Error('未找到 Code Editor 输入框');
       }
 
-      writeAngularTextarea(editorTextarea, fnRes.json);
-      await sleepMs(280);
-      if (!editorTextarea.value || !editorTextarea.value.trim().startsWith('[')) {
-        throw new Error('未能将工具声明 JSON 写入 Code Editor');
+      const writeDiag = await writeAngularTextarea(editorTextarea, fnRes.json);
+      if (!writeDiag.ok) {
+        throw new Error(`未能写入 Code Editor (ro=${writeDiag.wasReadonly}, dirty=${writeDiag.dirty}, len=${writeDiag.len})`);
+      }
+
+      // Switch to Visual Editor briefly if available to commit textarea blur & confirm Angular parsed our declarations
+      let visualInputCount = -1;
+      const hasVisualTab = await selectDialogTab(dialog, /visual\s*editor/i);
+      if (hasVisualTab) {
+        await waitForCondition(
+          () => dialog.querySelectorAll('ms-tab[label="Visual Editor"] input').length > 0,
+          700,
+          80
+        );
+        visualInputCount = dialog.querySelectorAll('ms-tab[label="Visual Editor"] input').length;
       }
 
       // 6. Click Save — note AI Studio validates ONLY on Save click and renders <div class="error"> on failure
@@ -700,8 +761,8 @@
         throw new Error(`AI Studio 拒绝保存工具声明：${errMsg}`);
       }
 
-      // 7. Mandatory post-save persistence verification (prevents false green when Save persisted empty [])
-      await sleepMs(220);
+      // 7. Mandatory post-save persistence verification (wait up to 1.5s for Angular ngModel async hydration!)
+      await sleepMs(260);
       let persistedCount = 0;
       const verifyEditBtn = getAiStudioToolControls().editBtn;
       if (verifyEditBtn && !verifyEditBtn.disabled && verifyEditBtn.getAttribute('aria-disabled') !== 'true') {
@@ -713,13 +774,22 @@
         );
         if (vDialog) {
           await ensureCodeEditorTab(vDialog);
-          const vTa = await waitForCondition(() => findCodeEditorTextarea(vDialog), 1500, 100);
+          const vTa = await waitForCondition(() => {
+            const ta = findCodeEditorTextarea(vDialog);
+            return ta && ta.value.trim().startsWith('[') ? ta : null;
+          }, 1500, 80);
           const rawSaved = (vTa?.value || '').trim();
           if (rawSaved.startsWith('[')) {
             try {
               const parsed = JSON.parse(rawSaved);
               if (Array.isArray(parsed)) persistedCount = parsed.length;
             } catch {}
+          }
+          // Fallback verify via Visual Editor tab if Code Editor ngModel hasn't hydrated text yet
+          if (persistedCount === 0 && await selectDialogTab(vDialog, /visual\s*editor/i)) {
+            await sleepMs(250);
+            const nameInputs = vDialog.querySelectorAll('ms-tab[label="Visual Editor"] input[aria-label*="Function name" i], ms-tab[label="Visual Editor"] input');
+            if (nameInputs.length > 0) persistedCount = Math.max(1, Math.floor(nameInputs.length / 3));
           }
           const closeBtn = vDialog.querySelector('button[aria-label="close"][matdialogclose], button[aria-label="close"]');
           if (closeBtn) closeBtn.click();
@@ -730,7 +800,9 @@
       if (persistedCount === 0) {
         try { await navigator.clipboard.writeText(fnRes.json); } catch {}
         state.aiStudioVerifiedCount = 0;
-        throw new Error('保存后复核发现 Code Editor 为空（0 个工具），已将 JSON 复制到剪贴板，请手动点右侧 Edit 粘贴保存。');
+        throw new Error(
+          `保存后复核发现 Code Editor 为空（ro=${writeDiag.wasReadonly}, dirty=${writeDiag.dirty}, vis=${visualInputCount}, len=${writeDiag.len}）。已将 JSON 复制到剪贴板，请手动点右侧 Edit → Ctrl+V → Save。`
+        );
       }
 
       // 8. Enable Auto-Run so model tool calls execute & return automatically without manual clicks
