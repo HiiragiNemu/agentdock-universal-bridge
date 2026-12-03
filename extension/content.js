@@ -21,9 +21,25 @@
     statusText: '正在连接本机 AgentDock...',
     pendingQueue: [], // { id, kind: 'fenced' | 'function-call', calls: [{tool, arguments}], element? }
     history: [],
-    seenHashes: new Set(),
+    seenByNode: new WeakMap(), // Element -> Set<string> so repeat tool calls in later turns are never dropped
+    streamRetryTimer: null,
+    nextItemSeq: 1,
     bootstrappedAt: Date.now(),
   };
+
+  function hasSeenOnNode(el, key) {
+    const set = state.seenByNode.get(el);
+    return Boolean(set && set.has(key));
+  }
+
+  function markSeenOnNode(el, key) {
+    let set = state.seenByNode.get(el);
+    if (!set) {
+      set = new Set();
+      state.seenByNode.set(el, set);
+    }
+    set.add(key);
+  }
 
   function stableHash(str) {
     let hash = 2166136261;
@@ -221,7 +237,20 @@
   }
 
   function scanForToolCalls(bootstrapOnly = false) {
-    if (isModelStreaming()) return;
+    if (isModelStreaming()) {
+      // Retry shortly after streaming ends even if the Stop button hides via attribute change only.
+      if (!bootstrapOnly && !state.streamRetryTimer) {
+        state.streamRetryTimer = setTimeout(() => {
+          state.streamRetryTimer = null;
+          scanForToolCalls(false);
+        }, 850);
+      }
+      return;
+    }
+    if (state.streamRetryTimer) {
+      clearTimeout(state.streamRetryTimer);
+      state.streamRetryTimer = null;
+    }
 
     const codeNodes = document.querySelectorAll(
       'model-response code-block pre code[data-test-id="code-content"], pre code, code-block code, ms-code-block code'
@@ -248,11 +277,11 @@
       if (!calls) continue;
 
       const hash = `fenced-${stableHash(raw)}`;
-      if (state.seenHashes.has(hash)) continue;
-      state.seenHashes.add(hash);
+      if (hasSeenOnNode(pre, hash)) continue;
+      markSeenOnNode(pre, hash);
 
       if (!bootstrapOnly) {
-        state.pendingQueue.push({ id: hash, kind: 'fenced', calls });
+        state.pendingQueue.push({ id: `${hash}-${state.nextItemSeq++}`, kind: 'fenced', calls });
         added++;
       }
     }
@@ -289,12 +318,12 @@
         }
 
         const hash = `fncall-${stableHash(toolName + '::' + JSON.stringify(args))}`;
-        if (state.seenHashes.has(hash)) continue;
-        state.seenHashes.add(hash);
+        if (hasSeenOnNode(box, hash)) continue;
+        markSeenOnNode(box, hash);
 
         if (!bootstrapOnly) {
           state.pendingQueue.push({
-            id: hash,
+            id: `${hash}-${state.nextItemSeq++}`,
             kind: 'function-call',
             calls: [{ tool: toolName, arguments: args }],
             responseInput,
@@ -350,16 +379,24 @@
         const payload = JSON.stringify(payloadObj);
         setInputValue(item.responseInput, payload);
         if (state.autoSubmit) {
-          setTimeout(() => {
+          const trySubmitFnCard = attempt => {
+            const form = item.container?.querySelector('form.input-form') || item.container;
             const submitBtn =
-              item.container?.querySelector('form.input-form button[type="submit"], button[type="submit"], button[aria-label*="Submit" i], button[aria-label*="Send" i]') ||
+              form?.querySelector('button[type="submit"], button[aria-label*="Submit" i], button[aria-label*="Send" i], button:not([aria-expanded])') ||
               null;
-            if (submitBtn && !submitBtn.disabled && submitBtn.getAttribute('aria-disabled') !== 'true') {
+            if (submitBtn && isVisible(submitBtn) && !submitBtn.disabled && submitBtn.getAttribute('aria-disabled') !== 'true') {
               submitBtn.click();
-            } else {
-              clickSendButton();
+              return;
             }
-          }, 250);
+            if (attempt < 8) {
+              // Give Angular ReactiveForms time to mark the control dirty/valid before enabling submit
+              try {
+                item.responseInput.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText' }));
+              } catch {}
+              setTimeout(() => trySubmitFnCard(attempt + 1), 150);
+            }
+          };
+          setTimeout(() => trySubmitFnCard(0), 200);
         }
       } else {
         const replyBlock = results
@@ -391,6 +428,10 @@
     } finally {
       state.busy = false;
       renderHud();
+      // Drain remaining parallel/queued calls automatically when autoRun is enabled
+      if (isAuto && state.autoRun && !state.halted && state.pendingQueue.length > 0 && state.autoSteps < state.maxAutoSteps) {
+        setTimeout(() => void processNextPending(true), 450);
+      }
     }
   }
 

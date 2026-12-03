@@ -64,14 +64,16 @@ Google 后台经常会在几十秒内对同一个刷新令牌发起重复或并�
 
 可以在你的公网隧道（如 `connector` / 反向代理）与本机 AgentDock（`127.0.0.1:8765`）之间插入本仓库提供的零依赖本地兼容代理 **`gateway/google-oauth-compat.mjs`**：
 
-```bash
-# 生成 32 字节随机加密密钥（用于本地 AES-256-GCM 密文落盘）
-export GOOGLE_OAUTH_ENCRYPTION_KEY=$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")
-export GOOGLE_OAUTH_STATE_FILE="./google-oauth-vault.enc.json"
-
-# 默认监听 127.0.0.1:8766，上游转发到 AgentDock 127.0.0.1:8765
-npm run google-compat
-```
+- **Windows 零配置双击启动（推荐，自动用 DPAPI 生成并保管 AES-256 密钥）**：
+  - 临时测试运行：直接双击根目录的 **`Start-GoogleCompat.bat`**（自动监听 `127.0.0.1:8766` → 转发本机 `127.0.0.1:8765`）；
+  - 注册开机静默自启：双击 **`Install-GoogleCompat-Autostart.bat`**（随时可双击 **`Uninstall-GoogleCompat-Autostart.bat`** 卸载）；
+  - 密钥与密文令牌库自动存放在 `%LOCALAPPDATA%\agentdock-universal-bridge\`，无需手动管理任何密码。
+- **macOS / Linux 启动**：
+  ```bash
+  export GOOGLE_OAUTH_ENCRYPTION_KEY=$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")
+  export GOOGLE_OAUTH_STATE_FILE="./google-oauth-vault.enc.json"
+  npm run google-compat
+  ```
 
 然后将你的公网连接器本地转发目标从 `127.0.0.1:8765` 指向 `127.0.0.1:8766`（或直接在 Node 连接器内 `import { createGoogleOAuthCompatProxy } from './google-oauth-compat.mjs'` 嵌入启动）。
 
@@ -90,14 +92,27 @@ node gateway/google-oauth-compat.mjs --help
 
 ### 场景 3：可选 · 自建零 Docker Cloudflare Worker 网关
 
-如果你还没有公网 HTTPS 入口，可以直接部署 `gateway/worker.mjs`（参考 `gateway/wrangler.jsonc.example`），再在本机运行：
+如果你还没有公网 HTTPS 入口（本机需 Node.js >= 22.4）：
 
-```bash
-GATEWAY_ORIGIN="https://your-gateway.workers.dev" \
-BRIDGE_TOKEN="your-shared-bridge-secret" \
-AGENTDOCK_AUTH_TOKEN="your-agentdock-bearer-token" \
-npm run bridge
-```
+- **Windows 一键交互式部署向导**：
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\scripts\Deploy-Worker.ps1
+  ```
+- **或手动部署**：参考 `gateway/wrangler.jsonc.example` 和 `gateway/.env.example`，通过 `wrangler deploy` 部署 `gateway/worker.mjs` 后启动本机桥接：
+  - **Windows PowerShell**：
+    ```powershell
+    $env:GATEWAY_ORIGIN="https://your-gateway.workers.dev"
+    $env:BRIDGE_TOKEN="your-shared-bridge-secret"
+    $env:AGENTDOCK_AUTH_TOKEN="your-agentdock-bearer-token"
+    npm run bridge
+    ```
+  - **macOS / Linux**：
+    ```bash
+    GATEWAY_ORIGIN="https://your-gateway.workers.dev" \
+    BRIDGE_TOKEN="your-shared-bridge-secret" \
+    AGENTDOCK_AUTH_TOKEN="your-agentdock-bearer-token" \
+    npm run bridge
+    ```
 
 ---
 

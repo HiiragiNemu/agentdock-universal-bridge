@@ -267,9 +267,11 @@ export class UniversalGatewayDO {
         } catch {}
       });
       serverWs.addEventListener('close', () => {
-        if (this.bridgeWs === serverWs) this.bridgeWs = null;
-        for (const p of this.pending.values()) p.reject(new Error('Bridge disconnected'));
-        this.pending.clear();
+        if (this.bridgeWs === serverWs) {
+          this.bridgeWs = null;
+          for (const p of this.pending.values()) p.reject(new Error('Bridge disconnected'));
+          this.pending.clear();
+        }
       });
       return new Response(null, { status: 101, webSocket: clientWs });
     }

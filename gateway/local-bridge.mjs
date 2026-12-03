@@ -19,6 +19,11 @@ if (!origin || !bridgeToken || !agentdockToken) {
   process.exit(1);
 }
 
+if (typeof WebSocket !== 'function') {
+  console.error('Built-in WebSocket is unavailable in this Node.js version. Please upgrade to Node.js >= 22.4.');
+  process.exit(1);
+}
+
 const wsUrl = `${origin.replace(/^http/, 'ws')}/__bridge`;
 let retry = 0;
 

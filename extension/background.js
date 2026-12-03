@@ -197,6 +197,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const started = Date.now();
       try {
         const mcp = getClient(cfg);
+        // After MV3 Service Worker cold wakeup, cachedTools is empty; reload once so coerceArgumentsForMcp has inputSchema.
+        if (cachedTools.length === 0) {
+          try { await ensureTools(cfg); } catch {}
+        }
         const toolSpec = cachedTools.find(t => t.name === toolName);
         const finalArgs = toolSpec ? coerceArgumentsForMcp(args, toolSpec.inputSchema) : args;
         const rawResult = await mcp.callTool(toolName, finalArgs);

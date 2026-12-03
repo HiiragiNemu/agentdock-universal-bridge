@@ -235,7 +235,11 @@ export function coerceArgumentsForMcp(args, originalInputSchema) {
     if (typeof val !== 'string') continue;
     const def = props[key];
     if (!def || typeof def !== 'object') continue;
-    const expectsObject = def.type === 'object' || (Array.isArray(def.type) && def.type.includes('object'));
+    const expectsObject =
+      def.type === 'object' ||
+      (Array.isArray(def.type) && def.type.includes('object')) ||
+      (Array.isArray(def.anyOf) && def.anyOf.some(v => v && v.type === 'object')) ||
+      (Array.isArray(def.oneOf) && def.oneOf.some(v => v && v.type === 'object'));
     if (expectsObject) {
       const trimmed = val.trim();
       if (trimmed.startsWith('{') && trimmed.endsWith('}')) {

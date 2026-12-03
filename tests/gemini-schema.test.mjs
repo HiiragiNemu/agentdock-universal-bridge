@@ -125,15 +125,22 @@ test('buildUniversalSystemPrompt renders concise tool signatures', () => {
   assert.match(prompt, /```agentdock-tool/);
 });
 
-test('coerceArgumentsForMcp parses stringified JSON objects for object-typed MCP properties', () => {
+test('coerceArgumentsForMcp parses stringified JSON objects for object-typed and anyOf/oneOf MCP properties', () => {
   const schema = {
     type: 'object',
     properties: {
       cmd: { type: 'string' },
       env: { type: 'object', additionalProperties: { type: 'string' } },
+      meta: { anyOf: [{ type: 'object' }, { type: 'null' }] },
+      opts: { oneOf: [{ type: 'object' }, { type: 'null' }] },
     },
   };
-  const out = coerceArgumentsForMcp({ cmd: 'echo hi', env: '{"FOO":"bar"}' }, schema);
+  const out = coerceArgumentsForMcp(
+    { cmd: 'echo hi', env: '{"FOO":"bar"}', meta: '{"k":1}', opts: '{"fast":true}' },
+    schema
+  );
   assert.equal(out.cmd, 'echo hi');
   assert.deepEqual(out.env, { FOO: 'bar' });
+  assert.deepEqual(out.meta, { k: 1 });
+  assert.deepEqual(out.opts, { fast: true });
 });
