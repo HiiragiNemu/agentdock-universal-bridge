@@ -27,6 +27,7 @@
     geminiStuckRecoveryCount: 0,
     lastNativeApproveAt: 0,
     clickedApproveBtns: new WeakSet(),
+    contextInvalidated: false,
     autoSteps: 0,
     busy: false,
     mounting: false,
@@ -72,12 +73,32 @@
     return (hash >>> 0).toString(16).padStart(8, '0');
   }
 
+  function markContextInvalidated() {
+    if (state.contextInvalidated) return;
+    state.contextInvalidated = true;
+    state.halted = true;
+    state.statusText = '扩展刚完成更新升级，当前旧标签页通信已失效。请点下方「🔄 刷新本页」（或按 F5），刷新后会自动加载新版继续运行！';
+    try { observer.disconnect(); } catch {}
+    renderHud();
+  }
+
   async function sendBg(msg) {
-    const res = await chrome.runtime.sendMessage(msg);
-    if (!res || !res.ok) {
-      throw new Error(res?.error || '扩展后台通信失败');
+    if (state.contextInvalidated) {
+      throw new Error('扩展已更新，请按 F5 刷新当前页面');
     }
-    return res;
+    try {
+      const res = await chrome.runtime.sendMessage(msg);
+      if (!res || !res.ok) {
+        throw new Error(res?.error || '扩展后台通信失败');
+      }
+      return res;
+    } catch (err) {
+      const text = String(err?.message || err || '');
+      if (/Extension context invalidated|context invalidated|Receiving end does not exist/i.test(text)) {
+        markContextInvalidated();
+      }
+      throw err;
+    }
   }
 
   function isVisible(el) {
@@ -1396,35 +1417,48 @@
     }
   }
 
-  function tryAutoApproveGeminiMcp() {
-    if (SITE !== 'gemini') return false;
-    if (!state.autoRun || !state.autoApproveGeminiMcp || state.halted || state.busy || isModelStreaming()) return false;
-    if (Date.now() - state.lastNativeApproveAt < 1800) return false;
+  function getButtonLabelWithoutIcons(btn) {
+    if (!btn) return '';
+    const clone = btn.cloneNode(true);
+    clone.querySelectorAll?.('mat-icon, .material-icons, .material-symbols-outlined, .google-symbols, svg').forEach(n => n.remove());
+    return (clone.textContent || btn.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+  }
 
-    const APPROVE_RE = /^(?:允许|始终允许|允许一次|Allow|Always allow|Allow once)$/i;
-    const containers = document.querySelectorAll('model-response, mat-dialog-container, [role="dialog"], .cdk-overlay-pane');
+  function tryAutoApproveGeminiMcp() {
+    if (SITE !== 'gemini' || state.contextInvalidated) return false;
+    // Note: Do NOT require state.autoRun or !isModelStreaming()!
+    // Native @Agentdock MCP prompts "允许" mid-turn (often while Stop button is still visible) even if user hasn't turned on code-block autoRun.
+    if (!state.autoApproveGeminiMcp || state.halted || state.busy || isGeminiConnectingToAgentDock()) return false;
+    if (Date.now() - state.lastNativeApproveAt < 1400) return false;
+
+    const APPROVE_RE = /^(?:允许|始终允许|始终允许此应用|全部允许|允许一次|同意并继续|Allow|Always allow|Allow once|Allow all)$/i;
+    const ALWAYS_RE = /^(?:始终允许|始终允许此应用|全部允许|Always allow|Allow all)$/i;
+    const containers = document.querySelectorAll(
+      'model-response, main, chat-window, mat-dialog-container, [role="dialog"], .cdk-overlay-pane'
+    );
     for (const box of containers) {
-      if (box.closest('#agentdock-bridge-host, user-query, input-area-v2')) continue;
-      const buttons = box.querySelectorAll('button');
+      if (box.closest('#agentdock-bridge-host, user-query, input-area-v2, nav, side-navigation')) continue;
+      const buttons = [...box.querySelectorAll('button, [role="button"]')];
+      const matches = [];
       for (const btn of buttons) {
         if (state.clickedApproveBtns.has(btn)) continue;
         if (!isVisible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
-        if (btn.closest('#agentdock-bridge-host, user-query, input-area-v2')) continue;
-        const label = (btn.textContent || '').replace(/\s+/g, ' ').trim();
-        if (!APPROVE_RE.test(label)) continue;
-        // Prefer "Always allow" / "始终允许" if sibling exists, else click this Allow button
-        const siblingAlways = [...box.querySelectorAll('button')].find(
-          b => b !== btn && !state.clickedApproveBtns.has(b) && isVisible(b) && !b.disabled && /^(?:始终允许|Always allow)$/i.test((b.textContent || '').replace(/\s+/g, ' ').trim())
-        );
-        const target = siblingAlways || btn;
-        state.clickedApproveBtns.add(target);
-        state.lastNativeApproveAt = Date.now();
-        state.autoSteps++;
-        target.click();
-        state.statusText = `已自动点击 Gemini 原生 MCP「${(target.textContent || '').trim()}」继续执行...`;
-        renderHud();
-        return true;
+        if (btn.closest('#agentdock-bridge-host, user-query, input-area-v2, nav, side-navigation, header')) continue;
+        const label = getButtonLabelWithoutIcons(btn);
+        if (APPROVE_RE.test(label)) {
+          matches.push({ btn, label });
+        }
       }
+      if (matches.length === 0) continue;
+      // Prefer "始终允许" / "Always allow" over one-time "允许" when both appear on the same confirmation card
+      const chosen = matches.find(m => ALWAYS_RE.test(m.label)) || matches[matches.length - 1];
+      state.clickedApproveBtns.add(chosen.btn);
+      state.lastNativeApproveAt = Date.now();
+      state.autoSteps++;
+      chosen.btn.click();
+      state.statusText = `已自动点击 Gemini 原生 MCP「${chosen.label}」（绕过 Google 网页端反复弹窗 Bug）...`;
+      renderHud();
+      return true;
     }
     return false;
   }
@@ -1489,37 +1523,44 @@
         state.hasToken &&
         state.toolCount > 0 &&
         (!aiReady || Boolean(state.lastMountError));
-      const pillLabel = !state.connected
-        ? 'AgentDock 离线'
-        : geminiStuck
-          ? '⚠️ Gemini 原生连接卡住'
-          : pausedWithWork
-            ? state.haltReason === 'loop'
-              ? '⚠️ 疑似死循环已暂停'
-              : state.haltReason === 'manual'
-                ? '⏸ 已手动暂停'
-                : `⏸ 自动执行已暂停（${state.pendingQueue.length} 待执行）`
-            : state.lastMountError
-              ? 'AgentDock · 接入失败'
-              : needMount
-                ? `AgentDock v${esc(state.version)} · 待接入`
-                : SITE === 'aistudio' && aiReady
-                  ? `AgentDock 已就绪 (${state.aiStudioVerifiedCount || state.selectedToolCount || state.toolCount})`
-                  : SITE === 'gemini' && geminiSkillOpen
-                    ? 'AgentDock · 技能页就绪'
-                    : `AgentDock ${state.version ? `v${esc(state.version)}` : ''}`;
+      const pillLabel = state.contextInvalidated
+        ? '🔄 扩展已更新，请刷新本页'
+        : !state.connected
+          ? 'AgentDock 离线'
+          : geminiStuck
+            ? '⚠️ Gemini 原生连接卡住'
+            : pausedWithWork
+              ? state.haltReason === 'loop'
+                ? '⚠️ 疑似死循环已暂停'
+                : state.haltReason === 'manual'
+                  ? '⏸ 已手动暂停'
+                  : `⏸ 自动执行已暂停（${state.pendingQueue.length} 待执行）`
+              : state.lastMountError
+                ? 'AgentDock · 接入失败'
+                : needMount
+                  ? `AgentDock v${esc(state.version)} · 待接入`
+                  : SITE === 'aistudio' && aiReady
+                    ? `AgentDock 已就绪 (${state.aiStudioVerifiedCount || state.selectedToolCount || state.toolCount})`
+                    : SITE === 'gemini' && geminiSkillOpen
+                      ? 'AgentDock · 技能页就绪'
+                      : `AgentDock ${state.version ? `v${esc(state.version)}` : ''}`;
 
       rootEl.innerHTML = `
         <div class="pill" id="openBtn" title="打开 AgentDock 本机控制面板">
-          <span class="dot ${pausedWithWork || geminiStuck ? 'warn' : dotClass}"></span>
+          <span class="dot ${state.contextInvalidated ? 'err' : pausedWithWork || geminiStuck ? 'warn' : dotClass}"></span>
           <span>${pillLabel}</span>
-          ${geminiStuck ? '<button class="pill-action" id="recoverGeminiBtn">🔄 停止并重试</button>' : ''}
-          ${!geminiStuck && pausedWithWork ? '<button class="pill-action" id="resumeBtn">▶ 继续执行</button>' : ''}
-          ${needMount ? `<button class="pill-action" id="quickMountBtn" ${state.mounting ? 'disabled' : ''}>${state.mounting ? '接入中...' : '⚡ 一键接入'}</button>` : ''}
-          ${SITE === 'gemini' && geminiSkillOpen && state.hasToken && !pausedWithWork && !geminiStuck ? '<button class="pill-action" id="quickFillSkillBtn">⚡ 填入技能指令</button>' : ''}
-          ${!pausedWithWork && !geminiStuck && state.pendingQueue.length > 0 ? `<span class="count">${state.pendingQueue.length}</span>` : ''}
+          ${state.contextInvalidated ? '<button class="pill-action" id="reloadPageBtn">🔄 刷新本页</button>' : ''}
+          ${!state.contextInvalidated && geminiStuck ? '<button class="pill-action" id="recoverGeminiBtn">🔄 停止并重试</button>' : ''}
+          ${!state.contextInvalidated && !geminiStuck && pausedWithWork ? '<button class="pill-action" id="resumeBtn">▶ 继续执行</button>' : ''}
+          ${!state.contextInvalidated && needMount ? `<button class="pill-action" id="quickMountBtn" ${state.mounting ? 'disabled' : ''}>${state.mounting ? '接入中...' : '⚡ 一键接入'}</button>` : ''}
+          ${!state.contextInvalidated && SITE === 'gemini' && geminiSkillOpen && state.hasToken && !pausedWithWork && !geminiStuck ? '<button class="pill-action" id="quickFillSkillBtn">⚡ 填入技能指令</button>' : ''}
+          ${!state.contextInvalidated && !pausedWithWork && !geminiStuck && state.pendingQueue.length > 0 ? `<span class="count">${state.pendingQueue.length}</span>` : ''}
         </div>
       `;
+      shadow.getElementById('reloadPageBtn')?.addEventListener('click', e => {
+        e.stopPropagation();
+        location.reload();
+      });
       shadow.getElementById('recoverGeminiBtn')?.addEventListener('click', e => {
         e.stopPropagation();
         void recoverGeminiMcpHang(false);
@@ -1634,6 +1675,7 @@
         </div>
 
         <div class="status">${esc(state.statusText)}</div>
+        ${state.contextInvalidated ? '<button class="primary full-btn" id="reloadPanelBtn">🔄 刷新本页以加载新版扩展</button>' : ''}
         ${warnBanner}
         ${aiStudioMountBlock}
         ${geminiLongRunBlock}
@@ -1659,6 +1701,7 @@
       </div>
     `;
 
+    shadow.getElementById('reloadPanelBtn')?.addEventListener('click', () => location.reload());
     shadow.getElementById('closeBtn')?.addEventListener('click', () => {
       state.expanded = false;
       renderHud();
@@ -1938,10 +1981,10 @@
         lastSkillEditorState = skillOpenNow;
         renderHud();
       }
-      if (Date.now() - state.bootstrappedAt >= 2500) {
+      if (Date.now() - state.bootstrappedAt >= 2500 && !state.contextInvalidated) {
         checkGeminiMcpHang();
+        tryAutoApproveGeminiMcp();
         if (state.autoRun && !state.halted && !state.busy && !isModelStreaming()) {
-          tryAutoApproveGeminiMcp();
           scanForToolCalls(false);
         }
       }
