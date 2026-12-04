@@ -48,14 +48,22 @@
 
 ---
 
-### 场景 2：Gemini 网页版原生 MCP（防掉授权持久连接）
+### 场景 2：Gemini 网页版操控本机（两种方式任选）
 
-#### 1. 解锁并接入原生自定义 MCP
+#### 方式 A（推荐 · `v1.3.0+` 一键自动创建永久技能，0 弹窗、0 卡流、无上限长程）
 
-1. Gemini 的自定义连接器与开发者模式目前依赖支持的地区与英文界面（例如美区出口访问 `https://gemini.google.com/customize/connectors?hl=en` 与 `https://gemini.google.com/devmode?hl=en`）。
-2. 在 `customize/connectors?hl=en` 点击 **`+ Create custom app`**（或在 `devmode?hl=en` 点击 **`+ Create new`**），填入你的 AgentDock 公网 MCP 地址 `https://<your-agentdock-domain>/mcp`。
-3. 建议提前复制好 AgentDock 的 **OAuth 密码**，点击 **`Connect`** 后在 1 分钟内完成授权（避免 Google OAuth session token 过期）。
-4. 对话中输入 `@` 并从下拉菜单**点击选中**你创建的连接器胶囊，即可直接原生调用本机全部工具。
+1. 按「场景 1」安装扩展并填入本机 AgentDock Bearer Token。
+2. 打开 `https://gemini.google.com`，点右下角扩展面板里的绿色按钮 **`✨ 一键创建永久技能（@AgentDock 本机直连）`**：
+   - 扩展会**全自动**打开 `https://gemini.google.com/customize/skills` → 点「创建 → 手动创建」（若已存在则自动更新）→ 自动填入名称 `AgentDock 本机直连`、说明与本机实时工具协议 → 自动点「保存」并开启无上限自动执行。
+3. 之后在 Gemini 网页版任意对话（包括 **Neon 高**）输入 **`@AgentDock 本机直连`**，直接用自然语言派活即可——浏览器直连本机 `127.0.0.1:8765`，完全绕开 Google 原生 `processSession` 云端卡流与反复弹「允许」。
+
+#### 方式 B：原生远程 MCP（`@Agentdock` + 防掉授权兼容代理）
+
+> **注意**：原生远程 MCP、ChatGPT 与桌面/CLI MCP 客户端（Claude Code / Cursor / Gemini CLI 等）均**完全不依赖 Chrome 扩展**，直接连原生 AgentDock 即可工作。
+
+1. 在 `https://gemini.google.com/customize/connectors?hl=en` 点击 **`+ Create custom app`**，填入你的 AgentDock 公网 MCP 地址 `https://<your-agentdock-domain>/mcp` 并完成 OAuth 授权。
+2. 进入该应用的权限设置页（**应用操作**），将 **`只读`** 与 **`写入/删除`** 两个分组全部设为 **`始终允许`**；如果装有本扩展，还会自动在 `<remy-confirmation-card-v2>` 确认卡上优先点击 **`始终允许`** 并在卡流 45~50s 时自动停止重试。
+3. 对话中输入 `@` 并从下拉菜单**点击选中**你的连接器胶囊即可使用。
 
 #### 2. 防止隔天 / 并发刷新导致掉授权（`uvwt/agentdock#272`）
 

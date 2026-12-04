@@ -28,6 +28,7 @@
     geminiStuckRecoveryCount: 0,
     lastNativeApproveAt: 0,
     lastUrlContextAutoEnableAt: 0,
+    geminiSkillCreated: false,
     clickedApproveBtns: new WeakSet(),
     contextInvalidated: false,
     watcherTimerId: null,
@@ -1332,11 +1333,34 @@
     return String(str || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
 
+  const GEMINI_SKILL_TITLE = 'AgentDock 本机直连';
+
   function isGeminiSkillEditorOpen() {
     if (SITE !== 'gemini') return false;
     const titleInp = document.querySelector('skill-editor input.editor-title-input');
     const instrEl = document.querySelector('skill-editor div.content-editable[contenteditable="plaintext-only"], skill-editor [aria-label="技能指令"]');
     return Boolean(titleInp && instrEl && isVisible(instrEl));
+  }
+
+  function isGeminiSkillsPage() {
+    if (SITE !== 'gemini') return false;
+    return (
+      /\/customize\/skills\b/i.test(location.pathname) ||
+      Boolean(document.querySelector('gem-button.create-dropdown-button button, skill-editor'))
+    );
+  }
+
+  function findExistingAgentDockSkillCard() {
+    const cards = [...document.querySelectorAll('customize-card')];
+    for (const card of cards) {
+      const title = (card.querySelector('.title-text, .title')?.textContent || '').trim();
+      const primary = card.querySelector('button.card-primary-action');
+      const aria = (primary?.getAttribute('aria-label') || '').trim();
+      if (title === GEMINI_SKILL_TITLE || aria.startsWith(`${GEMINI_SKILL_TITLE},`) || aria === GEMINI_SKILL_TITLE) {
+        return { card, primary };
+      }
+    }
+    return null;
   }
 
   async function fillGeminiSkillEditor() {
@@ -1345,12 +1369,12 @@
     const descEl = document.querySelector('skill-editor div.description-text[contenteditable="plaintext-only"], skill-editor [aria-label="技能说明"]');
     const instrEl = document.querySelector('skill-editor div.content-editable[contenteditable="plaintext-only"], skill-editor [aria-label="技能指令"]');
     if (!titleInp || !instrEl) {
-      state.statusText = '请先在 Gemini 技能页点「新建技能」打开编辑表单，再点一键填入。';
+      state.statusText = '请先打开 Gemini 技能编辑表单，或点击「✨ 一键自动创建永久技能」。';
       renderHud();
       return false;
     }
     const res = await sendBg({ type: 'GET_SYSTEM_PROMPT', mode: 'system' });
-    setInputValue(titleInp, 'AgentDock 本机直连');
+    setInputValue(titleInp, GEMINI_SKILL_TITLE);
     if (descEl) {
       setInputValue(descEl, '直连本机 Windows AgentDock，支持无上限长程自动化任务，免云端中转与重复允许弹窗。');
     }
@@ -1361,14 +1385,131 @@
       state.haltReason = '';
       await sendBg({ type: 'SET_AUTO_RUN', autoRun: true }).catch(() => {});
     }
-    state.statusText = `已将 ${res.toolCount} 个本机工具协议填入当前 Gemini 技能！点页面「保存/创建」后，在任意对话输入 @AgentDock 本机直连 即可永久免注入长程运行。`;
+    state.statusText = `已自动填入 ${res.toolCount} 个本机工具协议（名称：${GEMINI_SKILL_TITLE}）！`;
+    renderHud();
+    return res;
+  }
+
+  async function autoCreateOrUpdateGeminiSkill({ autoSave = true } = {}) {
+    if (SITE !== 'gemini' || state.mounting) return false;
+    state.mounting = true;
+    state.geminiSkillCreated = false;
+    state.expanded = true;
+    state.statusText = '正在全自动创建/更新 Gemini 永久技能「AgentDock 本机直连」...';
+    renderHud();
+
+    try {
+      let updatedExisting = false;
+      if (!isGeminiSkillEditorOpen()) {
+        // Wait for either existing skill cards or the Create dropdown button to render
+        const ready = await waitForCondition(
+          () =>
+            findExistingAgentDockSkillCard() ||
+            document.querySelector('gem-button.create-dropdown-button button, header.page-header button.mat-mdc-menu-trigger[aria-haspopup="menu"]'),
+          6000,
+          120
+        );
+        if (!ready) {
+          throw new Error('未检测到 Gemini 技能页面的「创建」按钮，请确认页面已加载完成');
+        }
+
+        const existing = findExistingAgentDockSkillCard();
+        if (existing?.primary && isVisible(existing.primary)) {
+          updatedExisting = true;
+          state.statusText = `检测到已有「${GEMINI_SKILL_TITLE}」，正在打开并同步最新工具清单...`;
+          renderHud();
+          existing.primary.click();
+        } else {
+          const createTrigger = document.querySelector(
+            'gem-button.create-dropdown-button button, header.page-header button.mat-mdc-menu-trigger[aria-haspopup="menu"]'
+          );
+          if (!createTrigger || !isVisible(createTrigger)) {
+            throw new Error('未找到「创建」下拉按钮');
+          }
+          createTrigger.click();
+          const manualItem = await waitForCondition(() => {
+            const items = [...document.querySelectorAll('.customize-create-menu-panel button[role="menuitem"], div[role="menu"] button[role="menuitem"]')];
+            return (
+              items.find(b => isVisible(b) && b.querySelector('mat-icon[fonticon="edit"]')) ||
+              items.find(b => isVisible(b) && /手动创建|Create manually|Manual/i.test(getButtonLabelWithoutIcons(b))) ||
+              null
+            );
+          }, 3000, 80);
+          if (!manualItem) {
+            throw new Error('打开创建菜单后未找到「手动创建」选项');
+          }
+          manualItem.click();
+        }
+
+        const opened = await waitForCondition(() => isGeminiSkillEditorOpen(), 4500, 100);
+        if (!opened) {
+          throw new Error('未能打开技能编辑表单 (<skill-editor>)');
+        }
+        await sleepMs(220);
+      }
+
+      const filled = await fillGeminiSkillEditor();
+      if (!filled) {
+        throw new Error('写入技能表单失败');
+      }
+
+      if (autoSave) {
+        await sleepMs(260);
+        const saveBtn = await waitForCondition(() => {
+          const b = document.querySelector(
+            'gem-button.save-button button:not([disabled]):not([aria-disabled="true"]), skill-editor button[aria-label="保存技能"]:not([disabled]):not([aria-disabled="true"]), skill-editor button[aria-label*="Save" i]:not([disabled]):not([aria-disabled="true"])'
+          );
+          return b && isVisible(b) ? b : null;
+        }, 3000, 100);
+        if (!saveBtn) {
+          state.statusText = `已自动填完名称/说明/指令（${filled.toolCount} 工具），请手动点页面「创建/保存」按钮即可！`;
+          renderHud();
+          return true;
+        }
+        saveBtn.click();
+        await waitForCondition(
+          () => !isGeminiSkillEditorOpen() || Boolean(findExistingAgentDockSkillCard()),
+          5500,
+          120
+        );
+        state.geminiSkillCreated = true;
+        state.statusText = `✅ 永久技能「${GEMINI_SKILL_TITLE}」已自动${updatedExisting ? '更新' : '创建'}并保存（${filled.toolCount} 个本机工具）！点下方「🚀 去对话使用」，输入 @${GEMINI_SKILL_TITLE} 即可免弹窗、无上限长程操控本机。`;
+      }
+      return true;
+    } catch (err) {
+      state.statusText = `自动创建技能失败：${err.message}`;
+      return false;
+    } finally {
+      state.mounting = false;
+      renderHud();
+    }
+  }
+
+  async function startOneClickGeminiSkillFlow() {
+    if (SITE !== 'gemini') return false;
+    if (isGeminiSkillsPage()) {
+      return await autoCreateOrUpdateGeminiSkill({ autoSave: true });
+    }
+    await sendBg({ type: 'SET_PENDING_GEMINI_SKILL', pending: true }).catch(() => {});
+    window.open('https://gemini.google.com/customize/skills', '_blank', 'noopener');
+    state.statusText = '已打开 Gemini 技能页并将全自动完成「新建 → 填指令 → 保存」，稍等 2 秒即可！';
     renderHud();
     return true;
   }
 
+  async function maybeConsumePendingGeminiSkill() {
+    if (SITE !== 'gemini' || !isGeminiSkillsPage() || state.mounting || !state.connected || !state.hasToken || state.toolCount === 0) return;
+    try {
+      const res = await sendBg({ type: 'CONSUME_PENDING_GEMINI_SKILL' });
+      if (res?.active) {
+        void autoCreateOrUpdateGeminiSkill({ autoSave: true });
+      }
+    } catch {}
+  }
+
   async function enableGeminiDirectBridge() {
     if (SITE !== 'gemini') return false;
-    if (isGeminiSkillEditorOpen()) return await fillGeminiSkillEditor();
+    if (isGeminiSkillsPage()) return await autoCreateOrUpdateGeminiSkill({ autoSave: true });
     const res = await sendBg({ type: 'GET_SYSTEM_PROMPT', mode: 'chat' });
     if (!state.autoRun) {
       state.autoRun = true;
@@ -1583,7 +1724,7 @@
     const aiReady =
       SITE !== 'aistudio' ||
       ((sysReady || legacyNativeReady) && !state.lastMountError && !state.lastSawThoughtSigError);
-    const geminiSkillOpen = SITE === 'gemini' && isGeminiSkillEditorOpen();
+    const geminiSkillsActive = SITE === 'gemini' && (isGeminiSkillEditorOpen() || isGeminiSkillsPage());
     const dotClass = !state.connected || state.lastMountError
       ? 'err'
       : !state.hasToken || state.toolCount === 0 || !aiReady || state.geminiStuckAlerted
@@ -1619,7 +1760,7 @@
                   ? `AgentDock v${esc(state.version)} · 待接入`
                   : SITE === 'aistudio' && aiReady
                     ? `AgentDock 已就绪 (${state.aiStudioVerifiedCount || state.selectedToolCount || state.toolCount})`
-                    : SITE === 'gemini' && geminiSkillOpen
+                    : SITE === 'gemini' && geminiSkillsActive
                       ? 'AgentDock · 技能页就绪'
                       : `AgentDock ${state.version ? `v${esc(state.version)}` : ''}`;
 
@@ -1631,7 +1772,7 @@
           ${!state.contextInvalidated && geminiStuck ? '<button class="pill-action" id="recoverGeminiBtn">🔄 停止并重试</button>' : ''}
           ${!state.contextInvalidated && !geminiStuck && pausedWithWork ? '<button class="pill-action" id="resumeBtn">▶ 继续执行</button>' : ''}
           ${!state.contextInvalidated && needMount ? `<button class="pill-action" id="quickMountBtn" ${state.mounting ? 'disabled' : ''}>${state.mounting ? '接入中...' : '⚡ 一键接入'}</button>` : ''}
-          ${!state.contextInvalidated && SITE === 'gemini' && geminiSkillOpen && state.hasToken && !pausedWithWork && !geminiStuck ? '<button class="pill-action" id="quickFillSkillBtn">⚡ 填入技能指令</button>' : ''}
+          ${!state.contextInvalidated && SITE === 'gemini' && geminiSkillsActive && state.hasToken && !pausedWithWork && !geminiStuck ? `<button class="pill-action" id="quickFillSkillBtn" ${state.mounting ? 'disabled' : ''}>${state.mounting ? '创建中...' : '✨ 一键创建技能'}</button>` : ''}
           ${!state.contextInvalidated && !pausedWithWork && !geminiStuck && state.pendingQueue.length > 0 ? `<span class="count">${state.pendingQueue.length}</span>` : ''}
         </div>
       `;
@@ -1653,7 +1794,7 @@
       });
       shadow.getElementById('quickFillSkillBtn')?.addEventListener('click', e => {
         e.stopPropagation();
-        void fillGeminiSkillEditor();
+        void autoCreateOrUpdateGeminiSkill({ autoSave: true });
       });
       shadow.getElementById('openBtn')?.addEventListener('click', () => {
         state.expanded = true;
@@ -1721,17 +1862,20 @@
 
     const geminiLongRunBlock =
       SITE === 'gemini' && state.hasToken && state.toolCount > 0
-        ? `<button class="primary full-btn" id="geminiDirectBtn">
+        ? `<button class="primary full-btn" id="geminiDirectBtn" ${state.mounting ? 'disabled' : ''}>
              ${
-               geminiSkillOpen
-                 ? `⚡ 一键填入 AgentDock 本机直连技能（${state.selectedToolCount || state.toolCount} 工具）`
-                 : `⚡ 开启本机直连长程模式（免「允许」/免云端卡死/无上限）`
+               state.mounting
+                 ? '⏳ 正在全自动创建永久技能...'
+                 : isGeminiSkillsPage()
+                   ? `✨ 一键自动创建/更新永久技能（${state.selectedToolCount || state.toolCount} 工具）`
+                   : `✨ 一键创建永久技能（@AgentDock 本机直连 · 一次永久生效）`
              }
            </button>
+           ${state.geminiSkillCreated ? '<button class="primary full-btn" id="goGeminiChatBtn">🚀 立即去 Gemini 对话使用 @AgentDock 本机直连</button>' : ''}
            ${state.geminiStuckAlerted ? '<button class="danger full-btn" id="recoverGeminiPanelBtn">🔄 停止卡住的「正在连接 Agentdock」并重试</button>' : ''}
            <label class="toggle">
              <input type="checkbox" id="autoApproveGeminiChk" ${state.autoApproveGeminiMcp ? 'checked' : ''} />
-             <span>原生 @Agentdock 自动点「允许」+ 卡死自动恢复</span>
+             <span>原生 @Agentdock 自动点「始终允许」+ 卡死自动恢复</span>
            </label>`
         : '';
 
@@ -1767,8 +1911,8 @@
         </div>
 
         <div class="grid">
-          <button id="injectPromptBtn">${SITE === 'aistudio' ? '📋 填入配置测试提问' : '📋 仅填入直连提示词'}</button>
-          <button id="copyFnBtn">${SITE === 'gemini' ? '✨ 打开永久技能页' : '🧩 复制函数 JSON'}</button>
+          <button id="injectPromptBtn">${SITE === 'aistudio' ? '📋 填入配置测试提问' : '⚡ 本次对话直接启用'}</button>
+          <button id="copyFnBtn">${SITE === 'gemini' ? '✨ 打开技能页' : '🧩 复制函数 JSON'}</button>
           <button id="selfTestBtn">🧪 本机环境自检</button>
           <button id="scanNowBtn">🔍 扫描当前回复</button>
         </div>
@@ -1789,7 +1933,10 @@
       void mountAiStudioTools({ enableAutoRun: true, isAuto: false });
     });
     shadow.getElementById('geminiDirectBtn')?.addEventListener('click', () => {
-      void enableGeminiDirectBridge();
+      void startOneClickGeminiSkillFlow();
+    });
+    shadow.getElementById('goGeminiChatBtn')?.addEventListener('click', () => {
+      location.href = 'https://gemini.google.com/app';
     });
     shadow.getElementById('recoverGeminiPanelBtn')?.addEventListener('click', () => {
       void recoverGeminiMcpHang(false);
@@ -1848,7 +1995,11 @@
         }
 
         if (SITE === 'gemini' && isGeminiSkillEditorOpen()) {
-          await fillGeminiSkillEditor();
+          await autoCreateOrUpdateGeminiSkill({ autoSave: true });
+          return;
+        }
+        if (SITE === 'gemini') {
+          await enableGeminiDirectBridge();
           return;
         }
 
@@ -1867,9 +2018,7 @@
     });
     shadow.getElementById('copyFnBtn')?.addEventListener('click', async () => {
       if (SITE === 'gemini') {
-        window.open('https://gemini.google.com/customize/skills', '_blank', 'noopener');
-        state.statusText = '已打开 Gemini 技能页：点「新建技能」后，点右下角「⚡ 填入技能指令」保存即可永久免注入使用！';
-        renderHud();
+        void startOneClickGeminiSkillFlow();
         return;
       }
       try {
@@ -2094,6 +2243,7 @@
         renderHud();
       }
       if (Date.now() - state.bootstrappedAt >= 2500 && !state.contextInvalidated) {
+        void maybeConsumePendingGeminiSkill();
         checkGeminiMcpHang();
         tryAutoApproveGeminiMcp();
         if (state.autoRun && !state.halted && !state.busy && !isModelStreaming()) {

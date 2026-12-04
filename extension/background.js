@@ -211,6 +211,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return { ok: true, autoApproveGeminiMcp };
     }
 
+    if (type === 'SET_PENDING_GEMINI_SKILL') {
+      const pendingGeminiSkillAt = message.pending ? Date.now() : 0;
+      await chrome.storage.local.set({ pendingGeminiSkillAt });
+      return { ok: true, pendingGeminiSkillAt };
+    }
+
+    if (type === 'CONSUME_PENDING_GEMINI_SKILL') {
+      const stored = await chrome.storage.local.get(['pendingGeminiSkillAt']);
+      const ts = Number(stored.pendingGeminiSkillAt) || 0;
+      const active = ts > 0 && Date.now() - ts < 180_000;
+      if (ts > 0) await chrome.storage.local.set({ pendingGeminiSkillAt: 0 });
+      return { ok: true, active };
+    }
+
     if (type === 'GET_CONTENT_STATE') {
       return {
         ok: true,
