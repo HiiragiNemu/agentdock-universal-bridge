@@ -40,8 +40,8 @@
           </select>
         </label>
         <label class="field">
-          <span>每轮连续自动步数上限</span>
-          <input id="maxAutoSteps" type="number" min="1" max="200" value="30" />
+          <span>步数上限（0 = 无上限）</span>
+          <input id="maxAutoSteps" type="number" min="0" max="500" value="0" />
         </label>
       </div>
 
@@ -57,6 +57,10 @@
         <label class="checkbox">
           <input id="autoAttachAiStudio" type="checkbox" checked />
           <span>AI Studio 新对话自动接入 System Instructions 桥接并开启自动执行</span>
+        </label>
+        <label class="checkbox">
+          <input id="autoApproveGeminiMcp" type="checkbox" checked />
+          <span>Gemini 网页版自动确认原生 MCP「允许」+ 卡死自动恢复</span>
         </label>
       </div>
 

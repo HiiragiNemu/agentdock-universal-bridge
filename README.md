@@ -4,8 +4,8 @@
 
 一套**无 Docker、无 Linux 隔离壳、直接操控原生 Windows/macOS/Linux 宿主机**的通用本地控制桥接方案，围绕你本机运行的原生 **AgentDock**（`http://127.0.0.1:8765/mcp`），同时打通三大入口：
 
-- **Google AI Studio (`aistudio.google.com`)**：Chrome MV3 扩展直连本机 AgentDock。`v1.1.0+` 默认采用 **System Instructions 稳定桥接模式**（全自动写入系统指令并开启自动执行循环，**彻底绕过 Google AI Studio 前端针对 Gemini 4 原生 Function Calling 的 `missing a thought_signature` Bug**，同时可与 Google Search / URL context 共存），并保留原生 Function Calling 卡片自动回传作为兼容模式。
-- **Gemini 网页版 (`gemini.google.com`)**：支持原生远程 MCP（Connected Apps / Developer Mode）+ **本地 Google OAuth 持久化防吊销兼容代理**（彻底解决 Google 重复刷新导致 AgentDock 吊销授权的问题，见 `uvwt/agentdock#272`）。
+- **Google AI Studio (`aistudio.google.com`)**：Chrome MV3 扩展直连本机 AgentDock。`v1.2.0` 默认采用 **System Instructions 稳定桥接 + 无上限长程自动执行**（默认 `maxAutoSteps = 0` 不自动中断长程任务，仅手动点「紧急停止」或连续 5 次完全相同死循环时保护暂停；**彻底绕过 Gemini 4 `missing a thought_signature` Bug**，同时可与 Google Search / URL context 共存）。
+- **Gemini 网页版 (`gemini.google.com`)**：双模式支持长程任务——① **本机直连长程模式**（扩展直连 `127.0.0.1:8765`，一键启用或一键填入 **Gemini 技能 `customize/skills`** 永久复用，免「允许」弹窗、免云端中转卡死、无步数上限）；② **原生远程 MCP + 本地 Google OAuth 防吊销代理**（扩展新增自动点击「允许」与「正在连接 Agentdock」50s 卡流自动停止重试保护，见 `uvwt/agentdock#272`）。
 - **ChatGPT 网页版 (`chatgpt.com`)**：100% 保持原样透传兼容，不破坏已有插件与 OAuth 授权。
 
 ---
@@ -135,7 +135,7 @@ npm test
 
 - Chrome 扩展后台严格限制仅允许直连回环地址（`127.0.0.1` / `localhost` / `[::1]`），禁止外发到任意远程主机。
 - Bearer Token 仅存储在 `chrome.storage.local` 且只在 MV3 Service Worker 内使用，网页脚本无法读取。
-- 扩展默认关闭自动执行循环（`autoRun: false`），开启时自带单轮步数上限与「紧急停止」按钮。
+- 扩展提供**无上限长程模式**（默认 `maxAutoSteps = 0`），仅在你主动点「紧急停止」或检测到连续 5 次完全相同调用死循环时暂停；也可在弹窗中自定义单轮步数上限。
 - `google-oauth-compat.mjs` 的本地持久化令牌库采用 **AES-256-GCM** 加密落盘，密钥建议通过系统密钥链 / Windows DPAPI 注入内存并立即清除环境变量。
 - 请勿在仓库、公开截图或 Issue 中暴露个人公网域名、Bearer Token 或 OAuth 密码。
 

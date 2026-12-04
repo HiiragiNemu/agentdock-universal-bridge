@@ -44,10 +44,11 @@ async function init() {
     $('mcpUrl').value = c.mcpUrl || 'http://127.0.0.1:8765/mcp';
     $('token').value = c.token || '';
     $('preset').value = c.preset || 'all';
-    $('maxAutoSteps').value = c.maxAutoSteps || 30;
+    $('maxAutoSteps').value = Number.isFinite(Number(c.maxAutoSteps)) ? Number(c.maxAutoSteps) : 0;
     $('autoRun').checked = Boolean(c.autoRun);
     $('autoSubmit').checked = c.autoSubmit !== false;
     $('autoAttachAiStudio').checked = c.autoAttachAiStudio !== false;
+    $('autoApproveGeminiMcp').checked = c.autoApproveGeminiMcp !== false;
     await refreshStatus();
   } catch (err) {
     setStatus(err.message, 'err');
@@ -69,10 +70,14 @@ $('saveAndTestBtn').addEventListener('click', async () => {
         mcpUrl: $('mcpUrl').value.trim(),
         token: $('token').value.trim(),
         preset: $('preset').value,
-        maxAutoSteps: Number($('maxAutoSteps').value) || 30,
+        maxAutoSteps: (() => {
+          const v = Number($('maxAutoSteps').value);
+          return Number.isFinite(v) && v >= 0 ? Math.min(500, Math.floor(v)) : 0;
+        })(),
         autoRun: $('autoRun').checked,
         autoSubmit: $('autoSubmit').checked,
         autoAttachAiStudio: $('autoAttachAiStudio').checked,
+        autoApproveGeminiMcp: $('autoApproveGeminiMcp').checked,
       },
     });
     await refreshStatus();

@@ -13,7 +13,8 @@ const DEFAULT_CONFIG = {
   autoRun: false,
   autoSubmit: true,
   autoAttachAiStudio: true,
-  maxAutoSteps: 30,
+  autoApproveGeminiMcp: true,
+  maxAutoSteps: 0, // 0 = unlimited for long-horizon tasks (only manual stop or 5x identical stuck loop pauses)
   maxOutputChars: 16000,
 };
 
@@ -24,14 +25,16 @@ let cachedTools = [];
 let executionHistory = [];
 
 async function loadConfig() {
-  const stored = await chrome.storage.local.get([...Object.keys(DEFAULT_CONFIG), 'autoStepsCapV2']);
-  // v1.1.1 migration: the old default cap (10 consecutive auto steps) was too low for real multi-step tasks
-  // and silently paused AI Studio loops. Raise legacy default 10 -> 30 exactly once.
-  if (!stored.autoStepsCapV2) {
-    if (stored.maxAutoSteps === undefined || Number(stored.maxAutoSteps) === 10) stored.maxAutoSteps = 30;
-    await chrome.storage.local.set({ maxAutoSteps: stored.maxAutoSteps, autoStepsCapV2: true });
+  const stored = await chrome.storage.local.get([...Object.keys(DEFAULT_CONFIG), 'autoStepsCapV2', 'autoStepsCapV3']);
+  // v1.2.0 migration: default to 0 (unlimited steps for long-horizon tasks; smart stuck-loop guard replaces low step caps).
+  if (!stored.autoStepsCapV3) {
+    if (stored.maxAutoSteps === undefined || Number(stored.maxAutoSteps) === 10 || Number(stored.maxAutoSteps) === 30) {
+      stored.maxAutoSteps = 0;
+    }
+    await chrome.storage.local.set({ maxAutoSteps: stored.maxAutoSteps, autoStepsCapV3: true });
   }
   delete stored.autoStepsCapV2;
+  delete stored.autoStepsCapV3;
   return { ...DEFAULT_CONFIG, ...stored };
 }
 
@@ -45,6 +48,7 @@ function getClient(cfg) {
 }
 
 function sanitizeConfigForContent(cfg) {
+  const rawCap = Number(cfg.maxAutoSteps);
   return {
     mcpUrl: cfg.mcpUrl,
     hasToken: Boolean(cfg.token && cfg.token.trim()),
@@ -52,7 +56,8 @@ function sanitizeConfigForContent(cfg) {
     autoRun: Boolean(cfg.autoRun),
     autoSubmit: Boolean(cfg.autoSubmit),
     autoAttachAiStudio: cfg.autoAttachAiStudio !== false,
-    maxAutoSteps: Number(cfg.maxAutoSteps) || 30,
+    autoApproveGeminiMcp: cfg.autoApproveGeminiMcp !== false,
+    maxAutoSteps: Number.isFinite(rawCap) && rawCap >= 0 ? Math.min(500, Math.floor(rawCap)) : 0,
     maxOutputChars: Number(cfg.maxOutputChars) || 16000,
   };
 }
@@ -133,7 +138,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         autoRun: Boolean(message.config?.autoRun),
         autoSubmit: message.config?.autoSubmit !== false,
         autoAttachAiStudio: message.config?.autoAttachAiStudio !== false,
-        maxAutoSteps: Math.max(1, Math.min(200, Number(message.config?.maxAutoSteps) || 30)),
+        autoApproveGeminiMcp: message.config?.autoApproveGeminiMcp !== false,
+        maxAutoSteps: (() => {
+          const v = Number(message.config?.maxAutoSteps);
+          return Number.isFinite(v) && v >= 0 ? Math.min(500, Math.floor(v)) : 0;
+        })(),
         maxOutputChars: Math.max(2000, Math.min(64000, Number(message.config?.maxOutputChars) || 16000)),
       };
       // Validate loopback-only target for safety
@@ -159,6 +168,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return { ok: true, autoAttachAiStudio };
     }
 
+    if (type === 'SET_AUTO_APPROVE_GEMINI') {
+      const autoApproveGeminiMcp = Boolean(message.autoApproveGeminiMcp);
+      await chrome.storage.local.set({ autoApproveGeminiMcp });
+      return { ok: true, autoApproveGeminiMcp };
+    }
+
     if (type === 'GET_CONTENT_STATE') {
       return {
         ok: true,
@@ -166,6 +181,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         health: cachedHealth,
         toolCount: cachedTools.length,
         selectedToolCount: filterToolsByPreset(cachedTools, cfg.preset).length,
+        toolNames: cachedTools.map(t => t.name),
         history: executionHistory.slice(0, 15),
       };
     }

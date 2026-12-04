@@ -15,9 +15,18 @@
     autoRun: false,
     autoSubmit: true,
     autoAttachAiStudio: true,
-    maxAutoSteps: 30,
-    haltReason: '', // 'cap' (consecutive auto-step limit) | 'manual' (emergency stop)
+    autoApproveGeminiMcp: true,
+    maxAutoSteps: 0, // 0 = unlimited for long-horizon automation
+    haltReason: '', // 'manual' | 'loop' | 'cap'
     lastRealUserTurnCount: 0,
+    repeatSignature: '',
+    repeatStreak: 0,
+    knownTools: new Set(),
+    geminiConnectingSince: 0,
+    geminiStuckAlerted: false,
+    geminiStuckRecoveryCount: 0,
+    lastNativeApproveAt: 0,
+    clickedApproveBtns: new WeakSet(),
     autoSteps: 0,
     busy: false,
     mounting: false,
@@ -100,7 +109,7 @@
       return false;
     }
     const stopBtn = document.querySelector(
-      'button[aria-label="Stop response" i], button[aria-label="Stop" i], button[aria-label="停止回答"], button[aria-label="停止"], .stop-icon'
+      'gem-icon-button.send-button.stop, gem-icon-button.send-button.stop button, input-area-v2 mat-icon[fonticon="stop"], button[aria-label="停止回答"], button[aria-label="Stop response" i], button[aria-label="停止生成"], button[aria-label="Stop" i], button[aria-label="停止"], .stop-icon'
     );
     return Boolean(stopBtn && isVisible(stopBtn));
   }
@@ -174,19 +183,27 @@
       return true;
     }
     if (el.isContentEditable) {
-      try {
-        const selection = window.getSelection();
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        selection.removeAllRanges();
-        selection.addRange(range);
-        if (!document.execCommand('insertText', false, text) || !(el.textContent || '').includes(text.slice(0, 24))) {
-          el.textContent = text;
-        }
-      } catch {
+      let usedExec = false;
+      if (!text.includes('\n') && text.length <= 512) {
+        try {
+          const selection = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          selection.removeAllRanges();
+          selection.addRange(range);
+          usedExec = document.execCommand('insertText', false, text) && (el.textContent || '').includes(text.slice(0, 24));
+        } catch {}
+      }
+      if (!usedExec) {
+        // Direct write avoids slow Blink execCommand reflows on multi-line tool results in Quill (.ql-editor)
         el.textContent = text;
       }
-      el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      try {
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertFromPaste', data: text }));
+      } catch {
+        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+      }
+      el.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
       return true;
     }
     return false;
@@ -221,13 +238,18 @@
     }
 
     const geminiSend = [
-      'button[aria-label*="Send" i]:not([disabled])',
-      'button[aria-label*="发送" i]:not([disabled])',
-      'button.send-button:not([disabled])',
+      'gem-icon-button.send-button.submit:not(.stop) button:not([disabled]):not([aria-disabled="true"])',
+      'div[data-test-id="send-button-container"] gem-icon-button:not(.stop) button[aria-label="发送"]:not([disabled]):not([aria-disabled="true"])',
+      'div[data-test-id="send-button-container"] gem-icon-button:not(.stop) button[aria-label*="Send" i]:not([disabled]):not([aria-disabled="true"])',
+      'button[aria-label="发送"]:not([disabled]):not([aria-disabled="true"])',
+      'button[aria-label*="Send" i]:not([disabled]):not([aria-disabled="true"])',
+      'button.send-button:not(.stop):not([disabled]):not([aria-disabled="true"])',
     ];
     for (const sel of geminiSend) {
-      const btn = document.querySelector(sel);
-      if (btn && isVisible(btn)) {
+      const candidates = document.querySelectorAll(sel);
+      for (const btn of candidates) {
+        if (!isVisible(btn)) continue;
+        if (btn.closest('.stop') || /stop|停止/i.test(btn.getAttribute('aria-label') || '')) continue;
         btn.click();
         return true;
       }
@@ -336,15 +358,19 @@
       ).toLowerCase();
       const raw = (codeEl.textContent || '').trim();
 
-      const looksLikeBridge =
+      const hasLangTag =
         langHint.includes('agentdock-tool') ||
-        headerText.includes('agentdock-tool') ||
-        (raw.startsWith('{') && raw.includes('"tool"') && raw.includes('"arguments"')) ||
-        (raw.startsWith('[') && raw.includes('"tool"') && raw.includes('"arguments"'));
-
-      if (!looksLikeBridge) continue;
+        headerText.includes('agentdock-tool');
+      const looksLikeJson = (raw.startsWith('{') || raw.startsWith('[')) && raw.includes('"tool"');
+      if (!hasLangTag && !looksLikeJson) continue;
       const calls = parseToolBlockJson(raw);
       if (!calls) continue;
+      if (!hasLangTag && !raw.includes('"arguments"')) {
+        // Gemini Web renders unknown fenced languages as generic "代码段".
+        // Accept zero-arg calls like {"tool":"agentdock_context"} ONLY if every tool is a known AgentDock tool.
+        const allKnown = state.knownTools.size > 0 && calls.every(c => state.knownTools.has(c.tool));
+        if (!allKnown) continue;
+      }
 
       const hash = `fenced-${stableHash(raw)}`;
       if (hasSeenOnNode(blockContainer, hash)) continue;
@@ -449,10 +475,18 @@
 
   async function executePendingItem(item, isAuto = false) {
     if (state.busy) return;
-    if (isAuto && state.autoSteps >= state.maxAutoSteps) {
+    const callSig = JSON.stringify(item.calls.map(c => ({ tool: c.tool, args: c.arguments })));
+    if (isAuto && state.maxAutoSteps > 0 && state.autoSteps >= state.maxAutoSteps) {
       state.halted = true;
       state.haltReason = 'cap';
-      state.statusText = `本轮已连续自动执行 ${state.maxAutoSteps} 步，为安全起见已暂停（${state.pendingQueue.length} 个待执行）。点「▶ 继续执行」即可接着跑；你发送新消息时也会自动重置计数。`;
+      state.statusText = `已达到自定义步数上限 (${state.maxAutoSteps})，已暂停（${state.pendingQueue.length} 个待执行）。点「▶ 继续执行」可接着跑，或到扩展设置把上限设为 0（无上限）。`;
+      renderHud();
+      return;
+    }
+    if (isAuto && state.repeatStreak >= 5 && state.repeatSignature.startsWith(`${callSig}=>`)) {
+      state.halted = true;
+      state.haltReason = 'loop';
+      state.statusText = `检测到连续 5 次完全相同的工具调用与返回（疑似死循环），已自动保护暂停。点「▶ 继续执行」可强制重试。`;
       renderHud();
       return;
     }
@@ -581,8 +615,24 @@
               };
               setTimeout(() => tryRunAiStudio(0), 180);
             } else {
-              // Give Gemini's input bar ~350ms to swap the mic icon for the Send button
-              setTimeout(() => clickSendButton(), 350);
+              // Wait for Gemini Web's gem-icon-button.send-button.submit (not .stop) to become active before clicking
+              const trySendGemini = attempt => {
+                const sendBtns = document.querySelectorAll(
+                  'gem-icon-button.send-button.submit:not(.stop) button:not([disabled]):not([aria-disabled="true"]), button[aria-label="发送"]:not([disabled]):not([aria-disabled="true"]), button[aria-label*="Send" i]:not([disabled]):not([aria-disabled="true"])'
+                );
+                for (const btn of sendBtns) {
+                  if (isVisible(btn) && !btn.closest('.stop') && !/stop|停止/i.test(btn.getAttribute('aria-label') || '')) {
+                    btn.click();
+                    return;
+                  }
+                }
+                if (attempt < 14) {
+                  setTimeout(() => trySendGemini(attempt + 1), 140);
+                } else {
+                  clickSendButton();
+                }
+              };
+              setTimeout(() => trySendGemini(0), 220);
             }
           }
         } else {
@@ -591,7 +641,16 @@
         }
       }
 
-      if (isAuto) state.autoSteps++;
+      if (isAuto) {
+        state.autoSteps++;
+        const outSig = results.map(r => `${r.ok}:${String(r.output || '').slice(0, 140)}`).join('|');
+        const fullSig = `${callSig}=>${outSig}`;
+        if (fullSig === state.repeatSignature) state.repeatStreak++;
+        else {
+          state.repeatSignature = fullSig;
+          state.repeatStreak = 1;
+        }
+      }
       state.pendingQueue = state.pendingQueue.filter(p => p.id !== item.id);
       await refreshContentState();
       state.statusText = `已完成 ${item.calls.map(c => c.tool).join(', ')}`;
@@ -602,13 +661,14 @@
       renderHud();
       // Drain remaining queued calls only when we did NOT just trigger a new model turn (avoid colliding with streaming!)
       const justSubmittedFencedTurn = item.kind === 'fenced' && state.autoSubmit;
+      const underCap = state.maxAutoSteps === 0 || state.autoSteps < state.maxAutoSteps;
       if (
         !justSubmittedFencedTurn &&
         isAuto &&
         state.autoRun &&
         !state.halted &&
         state.pendingQueue.length > 0 &&
-        state.autoSteps < state.maxAutoSteps
+        underCap
       ) {
         setTimeout(() => void processNextPending(true), 450);
       }
@@ -624,16 +684,19 @@
     state.halted = false;
     state.haltReason = '';
     state.autoSteps = 0;
+    state.repeatSignature = '';
+    state.repeatStreak = 0;
+    state.geminiStuckRecoveryCount = 0;
     state.statusText = state.pendingQueue.length > 0
       ? `已恢复自动执行，正在继续处理 ${state.pendingQueue.length} 个待执行工具...`
-      : '已恢复自动执行并重置步数计数。';
+      : '已恢复自动执行并重置计数。';
     renderHud();
     if (state.autoRun && state.pendingQueue.length > 0) void processNextPending(true);
   }
 
   // A genuine (user-typed) new message starts a fresh task turn:
-  // reset the consecutive auto-step counter, lift a cap-induced pause and drop stale queued blocks from older turns.
-  // Our own synthetic submits (isTrusted === false) and <agentdock_result> replies never trigger this.
+  // reset step/loop counters, lift cap/loop pauses and drop stale queued blocks from older turns.
+  // Manual emergency stop (`haltReason === 'manual'`) stays paused until user clicks Resume.
   function handleGenuineUserSend({ allowEmpty = false } = {}) {
     if (!allowEmpty) {
       const inp = findPromptInput();
@@ -642,12 +705,15 @@
     }
     const hadStale = state.pendingQueue.length;
     state.autoSteps = 0;
+    state.repeatSignature = '';
+    state.repeatStreak = 0;
+    state.geminiStuckRecoveryCount = 0;
     state.pendingQueue = [];
-    if (state.halted && state.haltReason === 'cap') {
+    if (state.halted && (state.haltReason === 'cap' || state.haltReason === 'loop')) {
       state.halted = false;
       state.haltReason = '';
     }
-    if (hadStale) state.statusText = `检测到你发送了新消息：已重置自动步数并清理 ${hadStale} 个旧的待执行块。`;
+    if (hadStale) state.statusText = `检测到你发送了新消息：已重置计数并清理 ${hadStale} 个旧的待执行块。`;
     renderHud();
   }
 
@@ -685,9 +751,14 @@
       state.autoRun = Boolean(res.config?.autoRun);
       state.autoSubmit = res.config?.autoSubmit !== false;
       state.autoAttachAiStudio = res.config?.autoAttachAiStudio !== false;
-      state.maxAutoSteps = Number(res.config?.maxAutoSteps) || 30;
+      state.autoApproveGeminiMcp = res.config?.autoApproveGeminiMcp !== false;
+      const rawCap = Number(res.config?.maxAutoSteps);
+      state.maxAutoSteps = Number.isFinite(rawCap) && rawCap >= 0 ? Math.floor(rawCap) : 0;
       state.toolCount = res.toolCount || 0;
       state.selectedToolCount = res.selectedToolCount || 0;
+      if (Array.isArray(res.toolNames) && res.toolNames.length > 0) {
+        state.knownTools = new Set(res.toolNames);
+      }
       state.history = res.history || [];
       if (res.health?.ok) {
         state.connected = true;
@@ -1093,6 +1164,9 @@
       state.version = res.health?.version || '';
       state.toolCount = res.toolCount || 0;
       state.selectedToolCount = res.selectedToolCount || 0;
+      if (Array.isArray(res.tools) && res.tools.length > 0) {
+        state.knownTools = new Set(res.tools.map(t => t.name).filter(Boolean));
+      }
       if (res.toolsError) {
         state.statusText = `在线 (v${state.version}) · ${res.toolsError}`;
       } else if (SITE === 'aistudio' && !isAiStudioBridgeReady()) {
@@ -1205,6 +1279,189 @@
     return String(str || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
 
+  function isGeminiSkillEditorOpen() {
+    if (SITE !== 'gemini') return false;
+    const titleInp = document.querySelector('skill-editor input.editor-title-input');
+    const instrEl = document.querySelector('skill-editor div.content-editable[contenteditable="plaintext-only"], skill-editor [aria-label="技能指令"]');
+    return Boolean(titleInp && instrEl && isVisible(instrEl));
+  }
+
+  async function fillGeminiSkillEditor() {
+    if (SITE !== 'gemini') return false;
+    const titleInp = document.querySelector('skill-editor input.editor-title-input');
+    const descEl = document.querySelector('skill-editor div.description-text[contenteditable="plaintext-only"], skill-editor [aria-label="技能说明"]');
+    const instrEl = document.querySelector('skill-editor div.content-editable[contenteditable="plaintext-only"], skill-editor [aria-label="技能指令"]');
+    if (!titleInp || !instrEl) {
+      state.statusText = '请先在 Gemini 技能页点「新建技能」打开编辑表单，再点一键填入。';
+      renderHud();
+      return false;
+    }
+    const res = await sendBg({ type: 'GET_SYSTEM_PROMPT', mode: 'system' });
+    setInputValue(titleInp, 'AgentDock 本机直连');
+    if (descEl) {
+      setInputValue(descEl, '直连本机 Windows AgentDock，支持无上限长程自动化任务，免云端中转与重复允许弹窗。');
+    }
+    setInputValue(instrEl, res.prompt);
+    if (!state.autoRun) {
+      state.autoRun = true;
+      state.halted = false;
+      state.haltReason = '';
+      await sendBg({ type: 'SET_AUTO_RUN', autoRun: true }).catch(() => {});
+    }
+    state.statusText = `已将 ${res.toolCount} 个本机工具协议填入当前 Gemini 技能！点页面「保存/创建」后，在任意对话输入 @AgentDock 本机直连 即可永久免注入长程运行。`;
+    renderHud();
+    return true;
+  }
+
+  async function enableGeminiDirectBridge() {
+    if (SITE !== 'gemini') return false;
+    if (isGeminiSkillEditorOpen()) return await fillGeminiSkillEditor();
+    const res = await sendBg({ type: 'GET_SYSTEM_PROMPT', mode: 'chat' });
+    if (!state.autoRun) {
+      state.autoRun = true;
+      state.halted = false;
+      state.haltReason = '';
+      await sendBg({ type: 'SET_AUTO_RUN', autoRun: true }).catch(() => {});
+    }
+    const inp = findPromptInput();
+    if (inp && setInputValue(inp, res.prompt)) {
+      state.statusText = `已开启 Gemini 本机直连长程模式（${res.toolCount} 工具 · 无上限自动执行 · 免「允许」弹窗），正在发送启用指令...`;
+      renderHud();
+      setTimeout(() => clickSendButton(), 280);
+      return true;
+    }
+    await navigator.clipboard.writeText(res.prompt);
+    state.statusText = `已复制 ${res.toolCount} 个工具的本机直连指令到剪贴板，请直接粘贴发送。`;
+    renderHud();
+    return false;
+  }
+
+  function findGeminiStopButton() {
+    const candidates = document.querySelectorAll(
+      'gem-icon-button.send-button.stop button, button[aria-label="停止回答"], button[aria-label="Stop response" i], button[aria-label="停止生成"], button[aria-label="Stop" i]'
+    );
+    for (const btn of candidates) {
+      if (isVisible(btn) && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') return btn;
+    }
+    return null;
+  }
+
+  function isGeminiConnectingToAgentDock() {
+    if (SITE !== 'gemini' || !isModelStreaming()) return false;
+    const responses = document.querySelectorAll('model-response, .response-container, [data-test-id="model-response"]');
+    const last = responses[responses.length - 1];
+    const txt = (last?.textContent || '').trim();
+    if (/正在连接\s*Agentdock|Connecting to\s*Agentdock/i.test(txt)) return true;
+    // Fallback: inspect visible connecting status indicators near the bottom of chat
+    const statusNodes = document.querySelectorAll('model-response span, model-response p, model-response div');
+    for (let i = statusNodes.length - 1; i >= Math.max(0, statusNodes.length - 30); i--) {
+      const t = (statusNodes[i]?.textContent || '').trim();
+      if (t.length < 80 && /正在连接\s*Agentdock|Connecting to\s*Agentdock/i.test(t) && isVisible(statusNodes[i])) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function recoverGeminiMcpHang(isAuto = false) {
+    if (SITE !== 'gemini' || state.busy) return false;
+    state.busy = true;
+    state.geminiConnectingSince = 0;
+    state.geminiStuckAlerted = false;
+    if (isAuto) state.geminiStuckRecoveryCount++;
+    state.statusText = '检测到 Gemini 原生 MCP「正在连接 Agentdock」卡住，正在停止并自动重试...';
+    renderHud();
+    try {
+      const stopBtn = findGeminiStopButton();
+      if (stopBtn) stopBtn.click();
+      await sleepMs(1400);
+      const inp = findPromptInput();
+      if (inp) {
+        setInputValue(inp, '刚才连接本机 AgentDock 时 Gemini 前端卡住了，请重新调用上一步工具并继续完成任务。');
+        await sleepMs(300);
+        clickSendButton();
+        state.statusText = isAuto
+          ? `已自动恢复卡住的 Gemini MCP 连接（第 ${state.geminiStuckRecoveryCount}/3 次），继续执行中...`
+          : '已停止并发送重试指令，继续执行中...';
+      } else {
+        state.statusText = '已点击停止；未找到输入框，请手动重发继续。';
+      }
+      return true;
+    } catch (err) {
+      state.statusText = `恢复失败：${err.message}`;
+      return false;
+    } finally {
+      state.busy = false;
+      renderHud();
+    }
+  }
+
+  function tryAutoApproveGeminiMcp() {
+    if (SITE !== 'gemini') return false;
+    if (!state.autoRun || !state.autoApproveGeminiMcp || state.halted || state.busy || isModelStreaming()) return false;
+    if (Date.now() - state.lastNativeApproveAt < 1800) return false;
+
+    const APPROVE_RE = /^(?:允许|始终允许|允许一次|Allow|Always allow|Allow once)$/i;
+    const containers = document.querySelectorAll('model-response, mat-dialog-container, [role="dialog"], .cdk-overlay-pane');
+    for (const box of containers) {
+      if (box.closest('#agentdock-bridge-host, user-query, input-area-v2')) continue;
+      const buttons = box.querySelectorAll('button');
+      for (const btn of buttons) {
+        if (state.clickedApproveBtns.has(btn)) continue;
+        if (!isVisible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+        if (btn.closest('#agentdock-bridge-host, user-query, input-area-v2')) continue;
+        const label = (btn.textContent || '').replace(/\s+/g, ' ').trim();
+        if (!APPROVE_RE.test(label)) continue;
+        // Prefer "Always allow" / "始终允许" if sibling exists, else click this Allow button
+        const siblingAlways = [...box.querySelectorAll('button')].find(
+          b => b !== btn && !state.clickedApproveBtns.has(b) && isVisible(b) && !b.disabled && /^(?:始终允许|Always allow)$/i.test((b.textContent || '').replace(/\s+/g, ' ').trim())
+        );
+        const target = siblingAlways || btn;
+        state.clickedApproveBtns.add(target);
+        state.lastNativeApproveAt = Date.now();
+        state.autoSteps++;
+        target.click();
+        state.statusText = `已自动点击 Gemini 原生 MCP「${(target.textContent || '').trim()}」继续执行...`;
+        renderHud();
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function checkGeminiMcpHang() {
+    if (SITE !== 'gemini') return;
+    if (isGeminiConnectingToAgentDock()) {
+      if (!state.geminiConnectingSince) {
+        state.geminiConnectingSince = Date.now();
+      }
+      const elapsed = Date.now() - state.geminiConnectingSince;
+      if (elapsed >= 50000 && !state.geminiStuckAlerted) {
+        state.geminiStuckAlerted = true;
+        state.statusText =
+          '提示：Gemini 原生 MCP 已卡在「正在连接 Agentdock」超过 50 秒（Google 网页端预览已知卡流）。点「🔄 停止并重试」可恢复，或改用「⚡ 开启本机直连长程模式」彻底摆脱云端卡死！';
+        renderHud();
+      }
+      if (
+        elapsed >= 55000 &&
+        state.autoRun &&
+        state.autoApproveGeminiMcp &&
+        !state.halted &&
+        !state.busy &&
+        state.geminiStuckRecoveryCount < 3
+      ) {
+        void recoverGeminiMcpHang(true);
+      }
+    } else if (state.geminiConnectingSince || state.geminiStuckAlerted) {
+      state.geminiConnectingSince = 0;
+      state.geminiStuckAlerted = false;
+      if (!isModelStreaming()) {
+        state.geminiStuckRecoveryCount = 0;
+      }
+      renderHud();
+    }
+  }
+
   function renderHud() {
     const hasTurns =
       SITE === 'aistudio' &&
@@ -1214,16 +1471,19 @@
     const aiReady =
       SITE !== 'aistudio' ||
       ((sysReady || legacyNativeReady) && !state.lastMountError && !state.lastSawThoughtSigError);
+    const geminiSkillOpen = SITE === 'gemini' && isGeminiSkillEditorOpen();
     const dotClass = !state.connected || state.lastMountError
       ? 'err'
-      : !state.hasToken || state.toolCount === 0 || !aiReady
+      : !state.hasToken || state.toolCount === 0 || !aiReady || state.geminiStuckAlerted
         ? 'warn'
         : 'ok';
 
     if (!state.expanded) {
-      const pausedWithWork = state.halted && state.pendingQueue.length > 0;
+      const pausedWithWork = state.halted && (state.pendingQueue.length > 0 || state.haltReason === 'loop' || state.haltReason === 'manual');
+      const geminiStuck = SITE === 'gemini' && state.geminiStuckAlerted;
       const needMount =
         !pausedWithWork &&
+        !geminiStuck &&
         SITE === 'aistudio' &&
         state.connected &&
         state.hasToken &&
@@ -1231,25 +1491,39 @@
         (!aiReady || Boolean(state.lastMountError));
       const pillLabel = !state.connected
         ? 'AgentDock 离线'
-        : pausedWithWork
-          ? `⏸ 自动执行已暂停（${state.pendingQueue.length} 个待执行）`
-          : state.lastMountError
-            ? 'AgentDock · 接入失败'
-            : needMount
-              ? `AgentDock v${esc(state.version)} · 待接入`
-              : SITE === 'aistudio' && aiReady
-                ? `AgentDock 已就绪 (${state.aiStudioVerifiedCount || state.selectedToolCount || state.toolCount})`
-                : `AgentDock ${state.version ? `v${esc(state.version)}` : ''}`;
+        : geminiStuck
+          ? '⚠️ Gemini 原生连接卡住'
+          : pausedWithWork
+            ? state.haltReason === 'loop'
+              ? '⚠️ 疑似死循环已暂停'
+              : state.haltReason === 'manual'
+                ? '⏸ 已手动暂停'
+                : `⏸ 自动执行已暂停（${state.pendingQueue.length} 待执行）`
+            : state.lastMountError
+              ? 'AgentDock · 接入失败'
+              : needMount
+                ? `AgentDock v${esc(state.version)} · 待接入`
+                : SITE === 'aistudio' && aiReady
+                  ? `AgentDock 已就绪 (${state.aiStudioVerifiedCount || state.selectedToolCount || state.toolCount})`
+                  : SITE === 'gemini' && geminiSkillOpen
+                    ? 'AgentDock · 技能页就绪'
+                    : `AgentDock ${state.version ? `v${esc(state.version)}` : ''}`;
 
       rootEl.innerHTML = `
         <div class="pill" id="openBtn" title="打开 AgentDock 本机控制面板">
-          <span class="dot ${pausedWithWork ? 'warn' : dotClass}"></span>
+          <span class="dot ${pausedWithWork || geminiStuck ? 'warn' : dotClass}"></span>
           <span>${pillLabel}</span>
-          ${pausedWithWork ? '<button class="pill-action" id="resumeBtn">▶ 继续执行</button>' : ''}
+          ${geminiStuck ? '<button class="pill-action" id="recoverGeminiBtn">🔄 停止并重试</button>' : ''}
+          ${!geminiStuck && pausedWithWork ? '<button class="pill-action" id="resumeBtn">▶ 继续执行</button>' : ''}
           ${needMount ? `<button class="pill-action" id="quickMountBtn" ${state.mounting ? 'disabled' : ''}>${state.mounting ? '接入中...' : '⚡ 一键接入'}</button>` : ''}
-          ${!pausedWithWork && state.pendingQueue.length > 0 ? `<span class="count">${state.pendingQueue.length}</span>` : ''}
+          ${SITE === 'gemini' && geminiSkillOpen && state.hasToken && !pausedWithWork && !geminiStuck ? '<button class="pill-action" id="quickFillSkillBtn">⚡ 填入技能指令</button>' : ''}
+          ${!pausedWithWork && !geminiStuck && state.pendingQueue.length > 0 ? `<span class="count">${state.pendingQueue.length}</span>` : ''}
         </div>
       `;
+      shadow.getElementById('recoverGeminiBtn')?.addEventListener('click', e => {
+        e.stopPropagation();
+        void recoverGeminiMcpHang(false);
+      });
       shadow.getElementById('resumeBtn')?.addEventListener('click', e => {
         e.stopPropagation();
         resumeAutoRun();
@@ -1257,6 +1531,10 @@
       shadow.getElementById('quickMountBtn')?.addEventListener('click', e => {
         e.stopPropagation();
         void mountAiStudioTools({ enableAutoRun: true, isAuto: false });
+      });
+      shadow.getElementById('quickFillSkillBtn')?.addEventListener('click', e => {
+        e.stopPropagation();
+        void fillGeminiSkillEditor();
       });
       shadow.getElementById('openBtn')?.addEventListener('click', () => {
         state.expanded = true;
@@ -1322,6 +1600,26 @@
            </label>`
         : '';
 
+    const geminiLongRunBlock =
+      SITE === 'gemini' && state.hasToken && state.toolCount > 0
+        ? `<button class="primary full-btn" id="geminiDirectBtn">
+             ${
+               geminiSkillOpen
+                 ? `⚡ 一键填入 AgentDock 本机直连技能（${state.selectedToolCount || state.toolCount} 工具）`
+                 : `⚡ 开启本机直连长程模式（免「允许」/免云端卡死/无上限）`
+             }
+           </button>
+           ${state.geminiStuckAlerted ? '<button class="danger full-btn" id="recoverGeminiPanelBtn">🔄 停止卡住的「正在连接 Agentdock」并重试</button>' : ''}
+           <label class="toggle">
+             <input type="checkbox" id="autoApproveGeminiChk" ${state.autoApproveGeminiMcp ? 'checked' : ''} />
+             <span>原生 @Agentdock 自动点「允许」+ 卡死自动恢复</span>
+           </label>`
+        : '';
+
+    const stepSummary = state.maxAutoSteps === 0
+      ? `自动执行循环（已跑 ${state.autoSteps} 步 · 无上限）`
+      : `自动执行循环 (${state.autoSteps}/${state.maxAutoSteps})`;
+
     rootEl.innerHTML = `
       <div class="panel">
         <div class="top">
@@ -1338,18 +1636,19 @@
         <div class="status">${esc(state.statusText)}</div>
         ${warnBanner}
         ${aiStudioMountBlock}
+        ${geminiLongRunBlock}
 
         <div class="row">
           <label class="toggle">
             <input type="checkbox" id="autoRunChk" ${state.autoRun ? 'checked' : ''} />
-            <span>自动执行循环 (${state.autoSteps}/${state.maxAutoSteps})</span>
+            <span>${stepSummary}</span>
           </label>
           <button class="${state.halted ? 'primary' : 'danger'} small" id="haltBtn">${state.halted ? '▶ 继续执行' : '紧急停止'}</button>
         </div>
 
         <div class="grid">
-          <button id="injectPromptBtn">${SITE === 'aistudio' ? '📋 填入配置测试提问' : '📋 注入控制提示词'}</button>
-          <button id="copyFnBtn">🧩 复制函数 JSON</button>
+          <button id="injectPromptBtn">${SITE === 'aistudio' ? '📋 填入配置测试提问' : '📋 仅填入直连提示词'}</button>
+          <button id="copyFnBtn">${SITE === 'gemini' ? '✨ 打开永久技能页' : '🧩 复制函数 JSON'}</button>
           <button id="selfTestBtn">🧪 本机环境自检</button>
           <button id="scanNowBtn">🔍 扫描当前回复</button>
         </div>
@@ -1368,15 +1667,29 @@
     shadow.getElementById('mountAiStudioBtn')?.addEventListener('click', () => {
       void mountAiStudioTools({ enableAutoRun: true, isAuto: false });
     });
+    shadow.getElementById('geminiDirectBtn')?.addEventListener('click', () => {
+      void enableGeminiDirectBridge();
+    });
+    shadow.getElementById('recoverGeminiPanelBtn')?.addEventListener('click', () => {
+      void recoverGeminiMcpHang(false);
+    });
     shadow.getElementById('autoAttachChk')?.addEventListener('change', async e => {
       state.autoAttachAiStudio = e.target.checked;
       await sendBg({ type: 'SET_AUTO_ATTACH', autoAttachAiStudio: state.autoAttachAiStudio }).catch(() => {});
       if (state.autoAttachAiStudio) maybeAutoAttachAiStudio();
     });
+    shadow.getElementById('autoApproveGeminiChk')?.addEventListener('change', async e => {
+      state.autoApproveGeminiMcp = e.target.checked;
+      await sendBg({ type: 'SET_AUTO_APPROVE_GEMINI', autoApproveGeminiMcp: state.autoApproveGeminiMcp }).catch(() => {});
+      if (state.autoApproveGeminiMcp) tryAutoApproveGeminiMcp();
+    });
     shadow.getElementById('autoRunChk')?.addEventListener('change', async e => {
       state.autoRun = e.target.checked;
       state.halted = false;
+      state.haltReason = '';
       state.autoSteps = 0;
+      state.repeatSignature = '';
+      state.repeatStreak = 0;
       await sendBg({ type: 'SET_AUTO_RUN', autoRun: state.autoRun }).catch(() => {});
       renderHud();
       if (state.autoRun && state.pendingQueue.length > 0) void processNextPending(true);
@@ -1388,7 +1701,7 @@
       }
       state.halted = true;
       state.haltReason = 'manual';
-      state.statusText = '已紧急暂停自动执行。';
+      state.statusText = '已手动紧急暂停自动执行（仅当你点击「▶ 继续执行」时恢复）。';
       renderHud();
     });
     shadow.getElementById('injectPromptBtn')?.addEventListener('click', async () => {
@@ -1413,13 +1726,18 @@
           return;
         }
 
+        if (SITE === 'gemini' && isGeminiSkillEditorOpen()) {
+          await fillGeminiSkillEditor();
+          return;
+        }
+
         const res = await sendBg({ type: 'GET_SYSTEM_PROMPT' });
         const inp = findPromptInput();
         if (inp && setInputValue(inp, res.prompt)) {
-          state.statusText = `已将 ${res.toolCount} 个本机工具的控制提示词注入输入框，点击发送即可启用！`;
+          state.statusText = `已将 ${res.toolCount} 个本机工具的直连提示词填入输入框（不走云端中转、无需点「允许」），点击发送即可启用！`;
         } else {
           await navigator.clipboard.writeText(res.prompt);
-          state.statusText = `已复制控制提示词到剪贴板（${res.toolCount} 个工具），请直接粘贴到对话或 System Instructions。`;
+          state.statusText = `已复制控制提示词到剪贴板（${res.toolCount} 个工具），请直接粘贴到对话或 Gemini 技能指令。`;
         }
       } catch (err) {
         state.statusText = `注入失败：${err.message}`;
@@ -1427,6 +1745,12 @@
       renderHud();
     });
     shadow.getElementById('copyFnBtn')?.addEventListener('click', async () => {
+      if (SITE === 'gemini') {
+        window.open('https://gemini.google.com/customize/skills', '_blank', 'noopener');
+        state.statusText = '已打开 Gemini 技能页：点「新建技能」后，点右下角「⚡ 填入技能指令」保存即可永久免注入使用！';
+        renderHud();
+        return;
+      }
       try {
         const res = await sendBg({ type: 'GET_AI_STUDIO_JSON' });
         await navigator.clipboard.writeText(res.json);
@@ -1450,6 +1774,7 @@
     });
     shadow.getElementById('scanNowBtn')?.addEventListener('click', () => {
       scanForToolCalls(false);
+      if (SITE === 'gemini') tryAutoApproveGeminiMcp();
       if (state.pendingQueue.length === 0) {
         state.statusText = '当前页面未发现新的未执行工具调用块。';
         renderHud();
@@ -1480,7 +1805,7 @@
   // Auto-refresh HUD status immediately when user saves Bearer Token or settings in popup
   try {
     chrome.storage?.onChanged?.addListener((changes, area) => {
-      if (area === 'local' && (changes.token || changes.mcpUrl || changes.preset || changes.autoRun || changes.autoAttachAiStudio || changes.maxAutoSteps)) {
+      if (area === 'local' && (changes.token || changes.mcpUrl || changes.preset || changes.autoRun || changes.autoAttachAiStudio || changes.autoApproveGeminiMcp || changes.maxAutoSteps)) {
         void pingHost();
       }
     });
@@ -1524,11 +1849,13 @@
           !/\/prompts\/new_chat\b/i.test(location.pathname);
         if (!isFirstSaveOfNewChat) {
           state.autoSteps = 0;
+          state.repeatSignature = '';
+          state.repeatStreak = 0;
           state.pendingQueue = [];
           state.lastRealUserTurnCount = [...document.querySelectorAll('[data-turn-role="User"], user-query')].filter(
             el => !String(el.textContent || '').includes('<agentdock_result')
           ).length;
-          if (state.haltReason === 'cap') {
+          if (state.haltReason === 'cap' || state.haltReason === 'loop') {
             state.halted = false;
             state.haltReason = '';
           }
@@ -1560,7 +1887,7 @@
       if (thoughtSigNow && !state.lastSawThoughtSigError) {
         state.lastSawThoughtSigError = true;
         state.statusText =
-          '检测到 Google AI Studio 的 Gemini 4 原生 Function Calling 已知前端 Bug（missing thought_signature）。请点击页面上方「+」新建空白对话，本扩展 v1.1.0 会自动改用 System Instructions 稳定模式，彻底绕过该报错！';
+          '检测到 Google AI Studio 的 Gemini 4 原生 Function Calling 已知前端 Bug（missing thought_signature）。请点击页面上方「+」新建空白对话，本扩展会自动改用 System Instructions 稳定模式，彻底绕过该报错！';
         state.expanded = true;
         renderHud();
       } else if (!thoughtSigNow && state.lastSawThoughtSigError) {
@@ -1578,6 +1905,45 @@
       }
       if (urlChanged || modelChanged || !sysReady) {
         maybeAutoAttachAiStudio();
+      }
+      // Long-horizon safety net: re-scan when idle & not streaming in case DOM updated without childList mutations
+      if (Date.now() - state.bootstrappedAt >= 2500 && state.autoRun && !state.halted && !state.busy && !isModelStreaming()) {
+        scanForToolCalls(false);
+      }
+    }, 1500);
+  } else {
+    // Gemini Web real-time watcher: SPA route changes, Skill editor toggle, native MCP "Allow" auto-approve, hang watchdog & long-horizon heartbeat
+    let lastSkillEditorState = false;
+    setInterval(() => {
+      if (location.href !== state.lastObservedUrl) {
+        state.lastObservedUrl = location.href;
+        state.autoSteps = 0;
+        state.repeatSignature = '';
+        state.repeatStreak = 0;
+        state.geminiConnectingSince = 0;
+        state.geminiStuckAlerted = false;
+        state.geminiStuckRecoveryCount = 0;
+        state.pendingQueue = [];
+        state.lastRealUserTurnCount = [...document.querySelectorAll('user-query')].filter(
+          el => !String(el.textContent || '').includes('<agentdock_result')
+        ).length;
+        if (state.haltReason === 'cap' || state.haltReason === 'loop') {
+          state.halted = false;
+          state.haltReason = '';
+        }
+        renderHud();
+      }
+      const skillOpenNow = isGeminiSkillEditorOpen();
+      if (skillOpenNow !== lastSkillEditorState) {
+        lastSkillEditorState = skillOpenNow;
+        renderHud();
+      }
+      if (Date.now() - state.bootstrappedAt >= 2500) {
+        checkGeminiMcpHang();
+        if (state.autoRun && !state.halted && !state.busy && !isModelStreaming()) {
+          tryAutoApproveGeminiMcp();
+          scanForToolCalls(false);
+        }
       }
     }, 1500);
   }
