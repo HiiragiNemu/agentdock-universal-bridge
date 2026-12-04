@@ -23,11 +23,14 @@
     repeatStreak: 0,
     knownTools: new Set(),
     geminiConnectingSince: 0,
+    geminiLastStreamLen: -1,
     geminiStuckAlerted: false,
     geminiStuckRecoveryCount: 0,
     lastNativeApproveAt: 0,
+    lastUrlContextAutoEnableAt: 0,
     clickedApproveBtns: new WeakSet(),
     contextInvalidated: false,
+    watcherTimerId: null,
     autoSteps: 0,
     busy: false,
     mounting: false,
@@ -73,12 +76,25 @@
     return (hash >>> 0).toString(16).padStart(8, '0');
   }
 
+  function cleanupBridgeInstance() {
+    if (state.watcherTimerId) {
+      clearInterval(state.watcherTimerId);
+      state.watcherTimerId = null;
+    }
+    if (state.streamRetryTimer) {
+      clearTimeout(state.streamRetryTimer);
+      state.streamRetryTimer = null;
+    }
+    try { observer.disconnect(); } catch {}
+  }
+  window.__AGENTDOCK_CLEANUP__ = cleanupBridgeInstance;
+
   function markContextInvalidated() {
     if (state.contextInvalidated) return;
     state.contextInvalidated = true;
     state.halted = true;
     state.statusText = '扩展刚完成更新升级，当前旧标签页通信已失效。请点下方「🔄 刷新本页」（或按 F5），刷新后会自动加载新版继续运行！';
-    try { observer.disconnect(); } catch {}
+    cleanupBridgeInstance();
     renderHud();
   }
 
@@ -1032,6 +1048,22 @@
         }
       }
 
+      // 1b. Auto-enable "URL context" if currently OFF & enabled:
+      // In System Instructions mode, URL context does NOT conflict with local tools, and keeping it ON prevents
+      // AI Studio from blocking <agentdock_result> turns whose command output happens to contain http(s) URLs!
+      const urlCtxSwitch = document.querySelector(
+        'button[role="switch"][aria-label="Browse the url context"], ms-browse-as-a-tool button[role="switch"]'
+      );
+      if (
+        urlCtxSwitch &&
+        urlCtxSwitch.getAttribute('aria-checked') !== 'true' &&
+        !urlCtxSwitch.disabled &&
+        urlCtxSwitch.getAttribute('aria-disabled') !== 'true'
+      ) {
+        urlCtxSwitch.click();
+        await sleepMs(140);
+      }
+
       // On auto-attach: if System instructions ALREADY has our bridge and native FC is OFF, reuse cleanly without flashing drawer
       if (isAuto && isAiStudioSystemBridgeActive() && !isAiStudioNativeFcOn()) {
         if (enableAutoRun && !state.autoRun) {
@@ -1427,12 +1459,39 @@
   function tryAutoApproveGeminiMcp() {
     if (SITE !== 'gemini' || state.contextInvalidated) return false;
     // Note: Do NOT require state.autoRun or !isModelStreaming()!
-    // Native @Agentdock MCP prompts "允许" mid-turn (often while Stop button is still visible) even if user hasn't turned on code-block autoRun.
+    // Native @Agentdock MCP renders <action-card><remy-confirmation-card-v2> mid-turn even if code-block autoRun is OFF.
     if (!state.autoApproveGeminiMcp || state.halted || state.busy || isGeminiConnectingToAgentDock()) return false;
     if (Date.now() - state.lastNativeApproveAt < 1400) return false;
 
     const APPROVE_RE = /^(?:允许|始终允许|始终允许此应用|全部允许|允许一次|同意并继续|Allow|Always allow|Allow once|Allow all)$/i;
     const ALWAYS_RE = /^(?:始终允许|始终允许此应用|全部允许|Always allow|Allow all)$/i;
+
+    // 1. Exact live Gemini Web MCP confirmation card: <action-card><remy-confirmation-card-v2>
+    //    Buttons: [不允许 (secondary)] [允许一次 (secondary)] [始终允许 (primary)]
+    const remyCards = document.querySelectorAll('remy-confirmation-card-v2, action-card remy-confirmation-card-v2');
+    for (const card of remyCards) {
+      if (!isVisible(card)) continue;
+      const btns = [...card.querySelectorAll('button:not([disabled]):not([aria-disabled="true"])')].filter(
+        b => !state.clickedApproveBtns.has(b) && isVisible(b)
+      );
+      if (btns.length === 0) continue;
+      const labeled = btns.map(b => ({ btn: b, label: getButtonLabelWithoutIcons(b) }));
+      const chosen =
+        labeled.find(x => ALWAYS_RE.test(x.label)) ||
+        labeled.find(x => x.btn.classList.contains('primary-button') && APPROVE_RE.test(x.label)) ||
+        labeled.find(x => APPROVE_RE.test(x.label));
+      if (chosen) {
+        state.clickedApproveBtns.add(chosen.btn);
+        state.lastNativeApproveAt = Date.now();
+        state.autoSteps++;
+        chosen.btn.click();
+        state.statusText = `已自动点击 Gemini 原生确认卡「${chosen.label}」继续执行...`;
+        renderHud();
+        return true;
+      }
+    }
+
+    // 2. Fallback across main / chat-window / dialogs for alternative confirmation layouts
     const containers = document.querySelectorAll(
       'model-response, main, chat-window, mat-dialog-container, [role="dialog"], .cdk-overlay-pane'
     );
@@ -1450,7 +1509,6 @@
         }
       }
       if (matches.length === 0) continue;
-      // Prefer "始终允许" / "Always allow" over one-time "允许" when both appear on the same confirmation card
       const chosen = matches.find(m => ALWAYS_RE.test(m.label)) || matches[matches.length - 1];
       state.clickedApproveBtns.add(chosen.btn);
       state.lastNativeApproveAt = Date.now();
@@ -1463,35 +1521,55 @@
     return false;
   }
 
+  function getGeminiLatestResponseTextLen() {
+    const responses = document.querySelectorAll('model-response, .response-container, [data-test-id="model-response"]');
+    if (responses.length === 0) return 0;
+    const last = responses[responses.length - 1];
+    return (last?.textContent || '').trim().length;
+  }
+
   function checkGeminiMcpHang() {
-    if (SITE !== 'gemini') return;
-    if (isGeminiConnectingToAgentDock()) {
+    if (SITE !== 'gemini' || state.contextInvalidated) return;
+    const streaming = isModelStreaming();
+    const connectingText = isGeminiConnectingToAgentDock();
+    if (streaming) {
+      const curLen = getGeminiLatestResponseTextLen();
+      // Reset stall clock whenever model output is actively growing (unless explicitly stuck on "正在连接 Agentdock")
+      if (!connectingText && state.geminiLastStreamLen >= 0 && curLen !== state.geminiLastStreamLen) {
+        state.geminiLastStreamLen = curLen;
+        state.geminiConnectingSince = Date.now();
+        if (state.geminiStuckAlerted) {
+          state.geminiStuckAlerted = false;
+          renderHud();
+        }
+        return;
+      }
+      state.geminiLastStreamLen = curLen;
       if (!state.geminiConnectingSince) {
         state.geminiConnectingSince = Date.now();
       }
       const elapsed = Date.now() - state.geminiConnectingSince;
-      if (elapsed >= 50000 && !state.geminiStuckAlerted) {
+      if (elapsed >= 45000 && !state.geminiStuckAlerted) {
         state.geminiStuckAlerted = true;
-        state.statusText =
-          '提示：Gemini 原生 MCP 已卡在「正在连接 Agentdock」超过 50 秒（Google 网页端预览已知卡流）。点「🔄 停止并重试」可恢复，或改用「⚡ 开启本机直连长程模式」彻底摆脱云端卡死！';
+        state.statusText = connectingText
+          ? '提示：Gemini 原生 MCP 已卡在「正在连接 Agentdock」超过 45 秒。即将自动停止重试，或改用「⚡ 开启本机直连长程模式」彻底摆脱云端卡流！'
+          : '提示：Gemini 网页版响应已静止转圈超过 45 秒（Google processSession 卡流）。点「🔄 停止并重试」或等待自动恢复！';
         renderHud();
       }
       if (
-        elapsed >= 55000 &&
-        state.autoRun &&
-        state.autoApproveGeminiMcp &&
+        elapsed >= 50000 &&
+        (state.autoApproveGeminiMcp || state.autoRun) &&
         !state.halted &&
         !state.busy &&
         state.geminiStuckRecoveryCount < 3
       ) {
         void recoverGeminiMcpHang(true);
       }
-    } else if (state.geminiConnectingSince || state.geminiStuckAlerted) {
+    } else if (state.geminiConnectingSince || state.geminiStuckAlerted || state.geminiLastStreamLen !== -1) {
       state.geminiConnectingSince = 0;
+      state.geminiLastStreamLen = -1;
       state.geminiStuckAlerted = false;
-      if (!isModelStreaming()) {
-        state.geminiStuckRecoveryCount = 0;
-      }
+      state.geminiStuckRecoveryCount = 0;
       renderHud();
     }
   }
@@ -1873,10 +1951,41 @@
     return targets.some(el => /missing a thought_signature/i.test(el?.textContent || ''));
   }
 
+  function tryRecoverAiStudioUrlContextCard() {
+    if (SITE !== 'aistudio' || state.contextInvalidated || state.busy || state.halted || isModelStreaming()) return false;
+    if (Date.now() - state.lastUrlContextAutoEnableAt < 4000) return false;
+    // AI Studio blocks a turn with an "Enable URL Context" card when <agentdock_result> stdout contains http(s) URLs while URL context is OFF
+    const allBtns = [...document.querySelectorAll('button')];
+    const enableBtn = allBtns.find(
+      b =>
+        isVisible(b) &&
+        !b.disabled &&
+        !b.closest('#agentdock-bridge-host') &&
+        /^Enable URL Context$/i.test((b.textContent || '').replace(/\s+/g, ' ').trim())
+    );
+    if (!enableBtn) return false;
+    state.lastUrlContextAutoEnableAt = Date.now();
+    enableBtn.click();
+    state.statusText = '检测到 AI Studio 因命令输出含 URL 弹出 Enable URL Context，已自动开启 URL Context 并继续...';
+    renderHud();
+    // If enabling URL Context doesn't auto-rerun within 900ms, click the latest Rerun button so the turn resumes automatically
+    setTimeout(() => {
+      if (isModelStreaming() || state.halted || state.contextInvalidated) return;
+      const reruns = [...document.querySelectorAll('button[aria-label*="Rerun" i], button[aria-label*="重新运行"]')].filter(
+        b => isVisible(b) && !b.disabled && !b.closest('#agentdock-bridge-host')
+      );
+      if (reruns.length > 0) {
+        reruns[reruns.length - 1].click();
+      }
+    }, 900);
+    return true;
+  }
+
   // Watch AI Studio SPA navigation, model switching & bridge state in real time
   if (SITE === 'aistudio') {
     state.lastObservedModel = getAiStudioSelectedModelText();
-    setInterval(() => {
+    state.watcherTimerId = setInterval(() => {
+      if (state.contextInvalidated) return;
       const urlChanged = location.href !== state.lastObservedUrl;
       const curModel = getAiStudioSelectedModelText();
       const modelChanged = Boolean(curModel && state.lastObservedModel && curModel !== state.lastObservedModel);
@@ -1949,15 +2058,18 @@
       if (urlChanged || modelChanged || !sysReady) {
         maybeAutoAttachAiStudio();
       }
-      // Long-horizon safety net: re-scan when idle & not streaming in case DOM updated without childList mutations
+      // Long-horizon safety net: recover Enable URL Context card & re-scan when idle
       if (Date.now() - state.bootstrappedAt >= 2500 && state.autoRun && !state.halted && !state.busy && !isModelStreaming()) {
-        scanForToolCalls(false);
+        if (!tryRecoverAiStudioUrlContextCard()) {
+          scanForToolCalls(false);
+        }
       }
     }, 1500);
   } else {
     // Gemini Web real-time watcher: SPA route changes, Skill editor toggle, native MCP "Allow" auto-approve, hang watchdog & long-horizon heartbeat
     let lastSkillEditorState = false;
-    setInterval(() => {
+    state.watcherTimerId = setInterval(() => {
+      if (state.contextInvalidated) return;
       if (location.href !== state.lastObservedUrl) {
         state.lastObservedUrl = location.href;
         state.autoSteps = 0;

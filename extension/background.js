@@ -111,6 +111,43 @@ function isExtensionPage(sender) {
   return Boolean(sender?.url && sender.url.startsWith(`chrome-extension://${chrome.runtime.id}/`));
 }
 
+// Seamlessly re-inject content.js into already-open AI Studio & Gemini Web tabs on extension install/update/reload
+// so long-running conversations never die with "Extension context invalidated."
+async function reinjectOpenTabs() {
+  if (!chrome.tabs?.query || !chrome.scripting?.executeScript) return;
+  try {
+    const tabs = await chrome.tabs.query({
+      url: ['https://aistudio.google.com/*', 'https://gemini.google.com/*'],
+    });
+    for (const tab of tabs) {
+      if (!tab?.id) continue;
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: () => {
+            try { window.__AGENTDOCK_CLEANUP__?.(); } catch {}
+            document.getElementById('agentdock-bridge-host')?.remove();
+            window.__AGENTDOCK_UNIVERSAL_BRIDGE_LOADED__ = false;
+            window.__AGENTDOCK_HOT_RELOAD__ = true;
+          },
+        });
+        await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          files: ['content.js'],
+        });
+      } catch {
+        // Ignore restricted/discarded tabs
+      }
+    }
+  } catch {
+    // Ignore when scripting API is unavailable in unit tests
+  }
+}
+
+chrome.runtime.onInstalled?.addListener(() => {
+  void reinjectOpenTabs();
+});
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
     const type = message?.type;

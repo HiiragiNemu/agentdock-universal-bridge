@@ -1,6 +1,6 @@
 {
   "name": "agentdock-universal-bridge",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "type": "module",
   "license": "MIT",
   "description": "Non-isolated universal local host control bridge for ChatGPT, Gemini Web, and Google AI Studio powered by native AgentDock.",
