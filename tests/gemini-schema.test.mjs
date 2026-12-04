@@ -127,6 +127,35 @@ test('buildUniversalSystemPrompt renders concise tool signatures', () => {
   assert.match(prompt, /```agentdock-tool/);
 });
 
+test('buildUniversalSystemPrompt mode="system" emits valid JSON example and Windows single-line / human-answer rules', () => {
+  const prompt = buildUniversalSystemPrompt(
+    [
+      {
+        name: 'exec_command',
+        description: 'Run command on Windows host',
+        inputSchema: {
+          type: 'object',
+          properties: { cmd: { type: 'string' }, execution_mode: { type: 'string' } },
+          required: ['cmd'],
+        },
+      },
+    ],
+    { preset: 'core', mode: 'system' }
+  );
+  assert.match(prompt, /^\[AgentDock Local Windows Bridge\]/);
+  assert.match(prompt, /SINGLE-LINE `cmd`/);
+  assert.match(prompt, /"execution_mode": "sync"/);
+  assert.match(prompt, /Natural-language final answer/i);
+  assert.ok(!prompt.includes('如果你明白上述协作格式'), 'system mode must not include unsolicited chat test prompt');
+
+  // Verify the example inside ```agentdock-tool``` is strictly valid JSON parseable by extractToolCallsFromText
+  const blocks = extractToolCallsFromText(prompt);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].calls[0].tool, 'exec_command');
+  assert.equal(blocks[0].calls[0].arguments.execution_mode, 'sync');
+  assert.match(blocks[0].calls[0].arguments.cmd, /powershell -NoProfile -Command "/);
+});
+
 test('coerceArgumentsForMcp parses stringified JSON objects for object-typed and anyOf/oneOf MCP properties', () => {
   const schema = {
     type: 'object',

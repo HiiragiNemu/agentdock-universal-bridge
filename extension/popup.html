@@ -56,7 +56,7 @@
         </label>
         <label class="checkbox">
           <input id="autoAttachAiStudio" type="checkbox" checked />
-          <span>AI Studio 新对话自动挂载全部工具并开启自动执行</span>
+          <span>AI Studio 新对话自动接入 System Instructions 桥接并开启自动执行</span>
         </label>
       </div>
 
@@ -69,8 +69,8 @@
     <section class="card">
       <h2>一键导出（用于 Google AI Studio &amp; Gemini 网页版）</h2>
       <div class="actions-col">
-        <button type="button" id="copyAiStudioBtn" class="btn-secondary">🧩 复制 AI Studio Function Calling JSON</button>
-        <button type="button" id="copyPromptBtn" class="btn-secondary">📋 复制通用本机控制 System Prompt</button>
+        <button type="button" id="copyPromptBtn" class="btn-secondary">📋 复制通用本机控制提示词</button>
+        <button type="button" id="copyAiStudioBtn" class="btn-secondary">🧩 复制 AI Studio 函数声明 JSON（Gemini 3 备用）</button>
       </div>
       <p class="hint">
         打开 <code>aistudio.google.com</code> 或 <code>gemini.google.com</code> 后，右下角会自动出现悬浮控制面板，可直接一键注入提示词、自检本机并执行工具。

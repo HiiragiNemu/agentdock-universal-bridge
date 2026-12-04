@@ -188,7 +188,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (tools.length === 0) {
         throw new Error('当前拉取到 0 个工具，请确认本机 AgentDock 正在运行且 Bearer Token 正确。');
       }
-      const prompt = buildUniversalSystemPrompt(tools, { preset: cfg.preset });
+      const prompt = buildUniversalSystemPrompt(tools, {
+        preset: cfg.preset,
+        mode: message.mode === 'system' ? 'system' : 'chat',
+      });
       return {
         ok: true,
         toolCount: filterToolsByPreset(tools, cfg.preset).length,

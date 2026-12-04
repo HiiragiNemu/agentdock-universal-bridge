@@ -4,7 +4,7 @@
 
 一套**无 Docker、无 Linux 隔离壳、直接操控原生 Windows/macOS/Linux 宿主机**的通用本地控制桥接方案，围绕你本机运行的原生 **AgentDock**（`http://127.0.0.1:8765/mcp`），同时打通三大入口：
 
-- **Google AI Studio (`aistudio.google.com`)**：Chrome MV3 扩展直连本机 AgentDock，支持原生 **Function Calling**（自动清洗 Gemini JSON Schema + 一键/自动执行本机工具并回填 `Function response`）与通用工具循环。
+- **Google AI Studio (`aistudio.google.com`)**：Chrome MV3 扩展直连本机 AgentDock。`v1.1.0+` 默认采用 **System Instructions 稳定桥接模式**（全自动写入系统指令并开启自动执行循环，**彻底绕过 Google AI Studio 前端针对 Gemini 4 原生 Function Calling 的 `missing a thought_signature` Bug**，同时可与 Google Search / URL context 共存），并保留原生 Function Calling 卡片自动回传作为兼容模式。
 - **Gemini 网页版 (`gemini.google.com`)**：支持原生远程 MCP（Connected Apps / Developer Mode）+ **本地 Google OAuth 持久化防吊销兼容代理**（彻底解决 Google 重复刷新导致 AgentDock 吊销授权的问题，见 `uvwt/agentdock#272`）。
 - **ChatGPT 网页版 (`chatgpt.com`)**：100% 保持原样透传兼容，不破坏已有插件与 OAuth 授权。
 
@@ -39,11 +39,12 @@
    - MCP 地址保持默认 `http://127.0.0.1:8765/mcp`
    - 粘贴 **AgentDock 控制面板** 中的 **Bearer Token**（仅保存在本地 `chrome.storage.local`，页面 JS 无法读取）
    - 点击 **保存并测试连接**，看到绿色 `v1.2.0 · XX 工具` 即成功。
-4. 打开 `https://aistudio.google.com`：
-   - **原生 Function Calling 全自动模式（推荐 · `v1.0.5+` 零手动操作）**：
-     1. 打开空白新对话（`/prompts/new_chat`）时，扩展会**自动**关闭与 Function Calling 互斥的 `Grounding with Google Search` / `URL context` / `Code execution` → 开启 `Function calling` → 强制切到 `Code Editor` 单次写入全部清洗后的 AgentDock 工具声明并保存复核 → 自动开启 **「自动执行循环」**。
-     2. 如果是在已有旧对话里（或 `Function calling` 开关虽开但内部为 0 个工具），右下角悬浮球会显示 **`🟡 未挂载 [⚡ 一键挂载]`**，点击 **`⚡ 一键挂载`** 即可全自动持久化并复核全部工具，变绿显示 **`🟢 AgentDock 已就绪 (19)`** 后直接提问即可控制电脑（注意点击输入框右侧 **`Run`** 或按 `Ctrl+Enter`，不要误点 `Add`）。
-   - **提示词辅助与通用代码块回退模式**：在 AI Studio 原生 Function Calling 就绪时点击 **「📋 注入控制提示词」** 会自动填入原生工具引导与测试指令；在无原生工具的网页端（如未开通原生 MCP 地区的 Gemini 网页版）则自动注入 ```` ```agentdock-tool ... ``` ```` 协议提示词。
+4. 打开 `https://aistudio.google.com/prompts/new_chat`：
+   - **System Instructions 全自动稳定模式（默认推荐 · `v1.1.0+` 全系 Gemini 4 零报错）**：
+     1. 打开空白新对话时，扩展会**自动**关闭易在 Gemini 4 上触发 Google 前端 `missing a thought_signature` 报错的原生 `Function calling` 开关（保留 Google Search / URL context 自由使用）→ 自动打开右侧 `System instructions` 抽屉写入精简的 AgentDock Windows 桥接协议并关闭复核 → 自动开启 **「自动执行循环」**。
+     2. 看到右下角变绿显示 **`🟢 AgentDock 已就绪 (19)`** 后，直接用自然语言提问（如 `输出一下我的计算机配置`）并按 `Ctrl+Enter` / 点 `Run`；模型发出的 ```` ```agentdock-tool``` ```` 会自动在本机 AgentDock 执行并回传 `<agentdock_result>`，模型随即用清晰自然的中文汇报真实本机结果。
+     3. 若在旧对话中看到未接入或曾触发 `thought_signature` 报错，点上方 **`+`** 新建空白对话，或点击右下角 **`⚡ 一键接入`** 即可切换为稳定模式。
+   - **原生 Function Calling 兼容模式（可选 · 仅推荐 Gemini 3.x）**：扩展仍内置 `🧩 复制函数 JSON` 与 `ms-function-call-chunk` 并行回填引擎；但因 Google AI Studio 前端目前仅对 `models/gemini-3*` 注入兼容 `thought_signature`，在 `Gemini 4` 系列上强烈建议使用默认 `System Instructions` 模式。
 
 ---
 

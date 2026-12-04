@@ -193,7 +193,7 @@ export function sanitizeMcpToolsList(tools) {
  * Generates a compact, reliable tool-calling system instruction for AI Studio / Gemini Web
  * Universal Bridge mode (no Docker, direct Windows host control via AgentDock).
  */
-export function buildUniversalSystemPrompt(tools, { preset = 'core+browser' } = {}) {
+export function buildUniversalSystemPrompt(tools, { preset = 'core+browser', mode = 'chat' } = {}) {
   const selected = filterToolsByPreset(tools, preset);
   const catalog = selected
     .map(tool => {
@@ -208,6 +208,34 @@ export function buildUniversalSystemPrompt(tools, { preset = 'core+browser' } = 
     })
     .join('\n');
 
+  if (mode === 'system') {
+    const exampleCall = JSON.stringify({
+      tool: 'exec_command',
+      arguments: {
+        cmd: 'powershell -NoProfile -Command "Get-CimInstance Win32_OperatingSystem | Select-Object Caption,OSArchitecture"',
+        execution_mode: 'sync',
+      },
+    });
+    return [
+      '[AgentDock Local Windows Bridge]',
+      'You are connected to the user\'s native local Windows PC via their AgentDock browser bridge (no Docker/Linux isolation; runtime defaults to "windows").',
+      'Whenever a user request needs real information or actions on their local computer (hardware specs, OS, files, directories, git repos, commands, etc.), do NOT claim you cannot access their computer. Instead, output ONE fenced code block with language `agentdock-tool` containing valid JSON, then STOP immediately and wait for the client to return `<agentdock_result>`:',
+      '',
+      '```agentdock-tool',
+      exampleCall,
+      '```',
+      '',
+      'Strict rules:',
+      '1. Emit a single JSON object `{"tool": "...", "arguments": {...}}` inside ```agentdock-tool``` (or a JSON array `[{"tool":...}, ...]` for parallel calls). Stop immediately after the closing ``` without fabricating any output.',
+      '2. Windows `exec_command` rule: ALWAYS pass a SINGLE-LINE `cmd` with NO literal newlines (separate PowerShell statements with `;` and use single quotes inside double-quoted `-Command "..."`), and set `"execution_mode": "sync"`.',
+      '3. Natural-language final answer rule: As soon as you receive `<agentdock_result>`, answer the user clearly and naturally in the user\'s language (e.g. concise Chinese with clean sections/bullets) based on the real returned data. NEVER dump raw JSON unless explicitly requested.',
+      '4. If a user message does not require local computer access, answer normally without emitting any `agentdock-tool` block.',
+      '',
+      'Available local AgentDock tools (* = required):',
+      catalog || '- (No tools loaded yet)',
+    ].join('\n');
+  }
+
   return [
     '【本机协作格式约定】',
     '我本机正在运行一个由我自己控制和审核的本地开发工具运行层（AgentDock），用于处理我的 Windows 电脑上的文件、命令、Git、Skill 等任务。',
@@ -219,7 +247,9 @@ export function buildUniversalSystemPrompt(tools, { preset = 'core+browser' } = 
     '',
     '输出约定：',
     '1. 需要本机信息时，在回复末尾输出一个 `agentdock-tool` 代码块（可为单个 JSON 对象，或数组 `[{"tool":...}, ...]`），然后停止并等待我把 `<agentdock_result>` 贴回给你。',
-    '2. 只需要普通回答、不需要查本机时，直接正常回答即可。',
+    '2. 在 Windows 上调用 `exec_command` 时，`cmd` 必须是单行命令（PowerShell `-Command "..."` 内用 `;` 分隔，不要包含原始换行）并设置 `"execution_mode": "sync"`。',
+    '3. 收到 `<agentdock_result>` 后，请直接用清晰自然的中文（或用户提问语言）整理并回答结果，不要堆砌原始 JSON。',
+    '4. 只需要普通回答、不需要查本机时，直接正常回答即可。',
     '',
     '我本机 AgentDock 当前支持的工具清单（带 * 为必填参数）：',
     catalog || '- (尚未拉取工具列表)',

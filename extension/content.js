@@ -19,6 +19,7 @@
     autoSteps: 0,
     busy: false,
     mounting: false,
+    aiStudioBridgeMode: '', // 'system' | 'native' | ''
     aiStudioFnActive: false,
     aiStudioVerifiedCount: 0,
     lastMountError: '',
@@ -31,6 +32,7 @@
     lastObservedUrl: location.href,
     lastObservedModel: '',
     lastSawModelUnavailable: false,
+    lastSawThoughtSigError: false,
     streamRetryTimer: null,
     nextItemSeq: 1,
     bootstrappedAt: Date.now(),
@@ -114,7 +116,12 @@
       ];
       for (const sel of selectors) {
         const list = [...document.querySelectorAll(sel)].filter(
-          el => isVisible(el) && !el.disabled && !el.closest('#agentdock-bridge-host')
+          el =>
+            isVisible(el) &&
+            !el.disabled &&
+            !el.closest(
+              '#agentdock-bridge-host, ms-system-instructions, ms-sliding-right-panel, .ms-sliding-right-panel-dialog, mat-dialog-container, ms-edit-function-declarations-dialog'
+            )
         );
         if (list.length > 0) return list[list.length - 1];
       }
@@ -186,16 +193,16 @@
   function clickSendButton() {
     if (SITE === 'aistudio') {
       const selectors = [
-        'ms-run-button button:not([disabled]):not(.showing-add)',
-        'button[aria-label="Run" i]:not([disabled])',
-        'button[aria-label*="Run" i]:not([disabled]):not(.showing-add)',
-        'button.run-button:not([disabled]):not(.showing-add)',
+        'ms-run-button button:not([disabled]):not([aria-disabled="true"]):not(.showing-add)',
+        'button[aria-label="Run" i]:not([disabled]):not([aria-disabled="true"])',
+        'button[aria-label*="Run" i]:not([disabled]):not([aria-disabled="true"]):not(.showing-add)',
+        'button.run-button:not([disabled]):not([aria-disabled="true"]):not(.showing-add)',
       ];
       for (const sel of selectors) {
         const candidates = document.querySelectorAll(sel);
         for (const btn of candidates) {
           const label = (btn.textContent || '').trim();
-          if (isVisible(btn) && !/^\s*add\b/i.test(label)) {
+          if (isVisible(btn) && btn.getAttribute('aria-disabled') !== 'true' && !/^\s*add\b/i.test(label) && !/^stop$/i.test(label)) {
             btn.click();
             return true;
           }
@@ -233,9 +240,9 @@
 
   function isInsideUserTurn(el) {
     if (!el) return false;
-    if (el.closest('textarea, input, [contenteditable="true"], #agentdock-bridge-host')) return true;
+    if (el.closest('textarea, input, [contenteditable="true"], #agentdock-bridge-host, ms-system-instructions, ms-sliding-right-panel')) return true;
     const turn = el.closest(
-      '[data-turn-role="User"], .user-prompt-container, user-query, .query-content, [class*="user-turn" i]'
+      '[data-turn-role="User"], .chat-turn-container.user, .user-prompt-container, user-query, .query-content, [class*="user-turn" i]'
     );
     return Boolean(turn);
   }
@@ -291,11 +298,19 @@
 
     for (const codeEl of codeNodes) {
       if (isInsideUserTurn(codeEl)) continue;
-      // Skip AI Studio native function-call argument blocks here; handled below as native function-call cards.
-      if (codeEl.closest('ms-function-call-chunk')) continue;
-      const pre = codeEl.closest('pre, code-block, ms-code-block') || codeEl;
-      const langHint = `${codeEl.className || ''} ${pre.className || ''} ${pre.getAttribute('language') || ''}`.toLowerCase();
-      const headerText = (pre.parentElement?.querySelector('.code-block-decoration, .header, header, .language')?.textContent || '').toLowerCase();
+      // Skip AI Studio native function-call argument blocks and private Thought accordion drafts!
+      if (codeEl.closest('ms-function-call-chunk, ms-applet-function-call-chunk, ms-thought-chunk, .thought-container')) continue;
+      // Prefer outer ms-code-block / code-block over inner <pre> so language header (.title-text) is visible inside blockContainer
+      const blockContainer = codeEl.closest('ms-code-block, code-block') || codeEl.closest('pre') || codeEl;
+      const preEl = codeEl.closest('pre') || blockContainer;
+      const langHint = `${codeEl.className || ''} ${preEl.className || ''} ${blockContainer.className || ''} ${blockContainer.getAttribute('language') || ''} ${blockContainer.getAttribute('data-test-language') || ''}`.toLowerCase();
+      const headerText = (
+        blockContainer.querySelector(
+          '.title-text, mat-panel-title, .mat-expansion-panel-header-title, .code-block-decoration, .header, header, .language'
+        )?.textContent ||
+        blockContainer.parentElement?.querySelector('.code-block-decoration, .header, header, .language')?.textContent ||
+        ''
+      ).toLowerCase();
       const raw = (codeEl.textContent || '').trim();
 
       const looksLikeBridge =
@@ -309,8 +324,8 @@
       if (!calls) continue;
 
       const hash = `fenced-${stableHash(raw)}`;
-      if (hasSeenOnNode(pre, hash)) continue;
-      markSeenOnNode(pre, hash);
+      if (hasSeenOnNode(blockContainer, hash)) continue;
+      markSeenOnNode(blockContainer, hash);
 
       if (!bootstrapOnly) {
         state.pendingQueue.push({ id: `${hash}-${state.nextItemSeq++}`, kind: 'fenced', calls });
@@ -516,8 +531,30 @@
         if (input) {
           setInputValue(input, replyBlock);
           if (state.autoSubmit) {
-            // Give Gemini's input bar ~350ms to swap the mic icon for the Send button
-            setTimeout(() => clickSendButton(), 350);
+            if (SITE === 'aistudio') {
+              // Wait for AI Studio's ms-run-button to flip from "Add +" (.showing-add) / aria-disabled="true" to active "Run"
+              const tryRunAiStudio = attempt => {
+                const runBtns = document.querySelectorAll(
+                  'ms-run-button button:not([disabled]):not([aria-disabled="true"]):not(.showing-add), button[aria-label="Run" i]:not([disabled]):not([aria-disabled="true"]):not(.showing-add)'
+                );
+                for (const btn of runBtns) {
+                  const lbl = (btn.textContent || '').trim();
+                  if (isVisible(btn) && btn.getAttribute('aria-disabled') !== 'true' && !/^\s*add\b/i.test(lbl) && !/^stop$/i.test(lbl)) {
+                    btn.click();
+                    return;
+                  }
+                }
+                if (attempt < 14) {
+                  setTimeout(() => tryRunAiStudio(attempt + 1), 120);
+                } else {
+                  clickSendButton();
+                }
+              };
+              setTimeout(() => tryRunAiStudio(0), 180);
+            } else {
+              // Give Gemini's input bar ~350ms to swap the mic icon for the Send button
+              setTimeout(() => clickSendButton(), 350);
+            }
           }
         } else {
           await navigator.clipboard.writeText(replyBlock);
@@ -565,7 +602,11 @@
       // Ignore transient errors
     }
     if (SITE === 'aistudio') {
+      state.aiStudioBridgeMode = isAiStudioBridgeReady() ? 'system' : isAiStudioNativeFcOn() ? 'native' : '';
       state.aiStudioFnActive = isAiStudioFunctionCallingActive();
+      if (state.aiStudioBridgeMode === 'system' && state.aiStudioVerifiedCount === 0) {
+        state.aiStudioVerifiedCount = state.selectedToolCount || state.toolCount;
+      }
     }
   }
 
@@ -583,8 +624,13 @@
     return fn();
   }
 
+  const AI_STUDIO_BRIDGE_MARKER = '[AgentDock Local Windows Bridge]';
+
   function getAiStudioToolControls() {
     return {
+      sysCardBtn: document.querySelector(
+        'button.system-instructions-card, button[aria-label="System instructions"], button[aria-label*="系统指令"]'
+      ),
       fnSwitch: document.querySelector(
         'button[role="switch"][aria-label="Function calling"], ms-run-settings-slide-toggle[toggleclass="function-calling-toggle"] button[role="switch"]'
       ),
@@ -610,12 +656,33 @@
     };
   }
 
-  function isAiStudioFunctionCallingActive() {
+  function isAiStudioNativeFcOn() {
     if (SITE !== 'aistudio') return false;
     const { fnSwitch } = getAiStudioToolControls();
     if (fnSwitch && fnSwitch.getAttribute('aria-checked') === 'true') return true;
     const chipNames = [...document.querySelectorAll('ms-horizontal-scroll.enabled-tool-container .tool-name, .enabled-tool .tool-name')];
     return chipNames.some(el => /function\s*calling/i.test(el.textContent || ''));
+  }
+
+  function isAiStudioSystemBridgeActive() {
+    if (SITE !== 'aistudio') return false;
+    const { sysCardBtn } = getAiStudioToolControls();
+    if (sysCardBtn && /AgentDock/i.test(sysCardBtn.textContent || '')) return true;
+    const openTa = document.querySelector(
+      'ms-system-instructions textarea, textarea[aria-label="System instructions"], textarea[aria-label*="系统指令"]'
+    );
+    if (openTa && /AgentDock/i.test(openTa.value || '')) return true;
+    return false;
+  }
+
+  function isAiStudioBridgeReady() {
+    if (SITE !== 'aistudio') return true;
+    return isAiStudioSystemBridgeActive() && !isAiStudioNativeFcOn();
+  }
+
+  function isAiStudioFunctionCallingActive() {
+    if (SITE !== 'aistudio') return false;
+    return isAiStudioBridgeReady() || isAiStudioNativeFcOn();
   }
 
   function isAiStudioEmptyNewChat() {
@@ -634,10 +701,10 @@
     return null;
   }
 
-  async function writeAngularTextarea(ta, text) {
+  async function writeAngularTextarea(ta, text, verifyFn = null) {
     if (!ta) return { ok: false, wasReadonly: true, dirty: false, len: 0 };
 
-    // 1. Click & focus <ms-text-editor> <textarea> so Angular sets sja/Aja=true and removes `readonly`
+    // 1. Click & focus <textarea> so Angular removes any `readonly` lock and activates ngModel binding
     const unlockAndFocus = () => {
       try { ta.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })); } catch {}
       try { ta.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true })); } catch {}
@@ -658,13 +725,15 @@
     }
 
     const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+    const prefixSample = text.slice(0, Math.min(32, text.length));
     const isAccepted = () =>
-      ta.value.trim().startsWith('[') &&
-      Math.abs(ta.value.length - text.length) <= 64;
+      typeof verifyFn === 'function'
+        ? Boolean(verifyFn(ta.value))
+        : ta.value.includes(prefixSample) && Math.abs(ta.value.length - text.length) <= 64;
 
     // Strategy 1 (Primary): Native prototype value setter + ONE single InputEvent('input').
-    // Never call document.execCommand('insertText') on multi-line JSON (~900 lines), which splits on \n
-    // and fires ~1,800 synchronous `input` + `cdkTextareaAutosize` layout reflows!
+    // Never call document.execCommand('insertText') on multi-line payloads, which splits on \n
+    // and fires hundreds of synchronous `input` + `cdkTextareaAutosize` layout reflows!
     unlockAndFocus();
     if (setter) setter.call(ta, text);
     else ta.value = text;
@@ -682,7 +751,7 @@
     }
     ta.dispatchEvent(new Event('change', { bubbles: true, composed: true }));
 
-    // Wait 2+ animation frames to ensure Angular [ngModel] & ms-text-editor signal (xHa) reconciled cleanly
+    // Wait 2+ animation frames to ensure Angular [ngModel] reconciled cleanly
     await sleepMs(160);
 
     // Strategy 2 (Fallback): Synthetic ClipboardEvent('paste') + setter + Event('input')
@@ -710,39 +779,42 @@
     };
   }
 
-  function isCodeEditorTabActive(dialog) {
-    const codePanel = dialog?.querySelector('ms-tab[label="Code Editor"] [role="tabpanel"]');
-    if (codePanel) return !codePanel.hidden;
-    const tabs = [...(dialog?.querySelectorAll('div[role="tablist"] button[role="tab"], button[role="tab"]') || [])];
-    const codeTab = tabs.find(b => /code\s*editor/i.test(b.textContent || ''));
-    return Boolean(codeTab && codeTab.getAttribute('aria-selected') === 'true');
+  function mergeAgentDockSystemInstruction(existing, bridgePrompt) {
+    const raw = String(existing || '').trim();
+    if (!raw) return bridgePrompt;
+    const markerIdx = raw.indexOf(AI_STUDIO_BRIDGE_MARKER);
+    if (markerIdx !== -1) {
+      const prefix = raw.slice(0, markerIdx).trim();
+      return prefix ? `${prefix}\n\n${bridgePrompt}` : bridgePrompt;
+    }
+    // Replace legacy v1.0.x English native FC hint if present
+    if (/AgentDock Function Calling tools/i.test(raw) && raw.length < 700) {
+      return bridgePrompt;
+    }
+    return `${raw}\n\n${bridgePrompt}`;
   }
 
-  async function ensureCodeEditorTab(dialog) {
-    if (!dialog || isCodeEditorTabActive(dialog)) return true;
-    const tabs = [...dialog.querySelectorAll('div[role="tablist"] button[role="tab"], button[role="tab"]')];
-    const codeTab = tabs.find(b => /code\s*editor/i.test(b.textContent || ''));
-    if (codeTab) {
-      codeTab.click();
-      await waitForCondition(() => isCodeEditorTabActive(dialog), 1200, 50);
-      await sleepMs(120);
-      return isCodeEditorTabActive(dialog);
-    }
-    return false;
+  function findAiStudioSystemTextarea() {
+    const ta = document.querySelector(
+      'ms-system-instructions textarea, textarea[aria-label="System instructions"], textarea[aria-label*="系统指令"]'
+    );
+    return ta && isVisible(ta) ? ta : null;
   }
 
   async function mountAiStudioTools({ enableAutoRun = true, isAuto = false } = {}) {
     if (SITE !== 'aistudio' || state.mounting) return false;
     state.mounting = true;
-    state.statusText = isAuto ? '正在自动挂载本机 AgentDock 工具到 AI Studio...' : '正在一键配置 AI Studio Function Calling...';
+    state.statusText = isAuto
+      ? '正在自动接入 AI Studio（System Instructions 稳定桥接）...'
+      : '正在一键接入 AI Studio（写入 System Instructions + 开自动执行）...';
     renderHud();
 
     try {
-      const fnRes = await sendBg({ type: 'GET_AI_STUDIO_JSON' });
+      const promptRes = await sendBg({ type: 'GET_SYSTEM_PROMPT', mode: 'system' });
       let ctrls = getAiStudioToolControls();
 
       // If Run settings right panel is collapsed on narrow screens, try opening it first
-      if (!ctrls.fnSwitch) {
+      if (!ctrls.sysCardBtn && !findAiStudioSystemTextarea()) {
         const openSettingsBtn = document.querySelector(
           'button[aria-label*="Toggle run settings" i], button[aria-label*="Run settings" i]'
         );
@@ -753,177 +825,122 @@
         }
       }
 
-      if (!ctrls.fnSwitch) {
-        throw new Error('未找到 AI Studio 右侧 Function calling 开关（请展开右侧 Run settings 面板后重试）');
-      }
-
-      // 1. Disable ALL 3 mutually exclusive tools (Google Search, URL context, Code execution)
-      for (const sw of ctrls.blockers) {
-        if (sw.getAttribute('aria-checked') === 'true' && !sw.disabled && sw.getAttribute('aria-disabled') !== 'true') {
-          sw.click();
-          await sleepMs(140);
+      // 1. Turn OFF native Function calling if currently enabled!
+      // Google AI Studio's Playground frontend only injects fallback thought_signature for models/gemini-3*,
+      // causing Gemini 4 native Function calling to fail with "missing a thought_signature".
+      // Turning native Function calling OFF eliminates that crash and keeps Google Search / URL context usable.
+      if (
+        ctrls.fnSwitch &&
+        ctrls.fnSwitch.getAttribute('aria-checked') === 'true' &&
+        !ctrls.fnSwitch.disabled &&
+        ctrls.fnSwitch.getAttribute('aria-disabled') !== 'true'
+      ) {
+        ctrls.fnSwitch.click();
+        await sleepMs(180);
+      } else {
+        const removeFnChip = document.querySelector('button[aria-label="Remove Function calling"]');
+        if (removeFnChip && isVisible(removeFnChip) && !removeFnChip.disabled) {
+          removeFnChip.click();
+          await sleepMs(180);
         }
       }
-      // Fallback: remove blocking chips from bottom toolbar if switches were hidden
-      for (const rm of ctrls.removeChips) {
-        if (isVisible(rm) && !rm.disabled) {
-          rm.click();
-          await sleepMs(140);
+
+      // On auto-attach: if System instructions ALREADY has our bridge and native FC is OFF, reuse cleanly without flashing drawer
+      if (isAuto && isAiStudioSystemBridgeActive() && !isAiStudioNativeFcOn()) {
+        if (enableAutoRun && !state.autoRun) {
+          state.autoRun = true;
+          state.halted = false;
+          state.autoSteps = 0;
+          await sendBg({ type: 'SET_AUTO_RUN', autoRun: true }).catch(() => {});
         }
+        state.lastMountError = '';
+        state.aiStudioVerifiedCount = promptRes.toolCount;
+        state.aiStudioBridgeMode = 'system';
+        state.aiStudioFnActive = true;
+        state.statusText = `AI Studio 已就绪！已通过 System Instructions 稳定接入 ${promptRes.toolCount} 个本机工具${state.autoRun ? '并开启自动执行' : ''}（全系 Gemini 4 免 thought_signature 报错）。`;
+        return true;
       }
 
-      // Wait for Function calling switch to become enabled
-      const fnReady = await waitForCondition(() => {
-        const { fnSwitch } = getAiStudioToolControls();
-        return fnSwitch && !fnSwitch.disabled && fnSwitch.getAttribute('aria-disabled') !== 'true' ? fnSwitch : null;
-      }, 2200, 100);
-      if (!fnReady) {
-        throw new Error('Function calling 开关仍处于禁用状态，请先关闭右侧互斥工具（Google Search / URL context / Code execution）');
-      }
-
-      // 2. Turn ON Function calling
-      if (fnReady.getAttribute('aria-checked') !== 'true') {
-        fnReady.click();
+      // 2. Open AI Studio's System instructions drawer (<ms-sliding-right-panel>) if not already open
+      let sysTa = findAiStudioSystemTextarea();
+      let openedDrawer = false;
+      if (!sysTa) {
+        ctrls = getAiStudioToolControls();
+        if (!ctrls.sysCardBtn) {
+          throw new Error('未找到 AI Studio 右侧 System instructions 入口（请展开右侧 Run settings 面板后重试）');
+        }
+        ctrls.sysCardBtn.click();
+        openedDrawer = true;
+        sysTa = await waitForCondition(findAiStudioSystemTextarea, 3500, 80);
+        if (!sysTa) {
+          throw new Error('点击 System instructions 后未找到系统指令输入框');
+        }
         await sleepMs(200);
       }
 
-      // Wait for Edit button to become enabled
-      const editBtn = await waitForCondition(() => {
-        const { editBtn: eb } = getAiStudioToolControls();
-        return eb && !eb.disabled && eb.getAttribute('aria-disabled') !== 'true' ? eb : null;
-      }, 2200, 100);
-      if (!editBtn) {
-        throw new Error('Function calling 的 Edit 按钮未启用');
-      }
-
-      // 3. Force AI Studio's Function Declarations dialog to construct directly on Tab 0 ("Code Editor")!
-      // By default AI Studio uses "1" ("Visual Editor"), which hides <textarea> on open and overwrites text on Save!
-      try {
-        window.localStorage.setItem('makersuite-function-declarations-editor-preference', '0');
-      } catch {}
-
-      editBtn.click();
-      const dialog = await waitForCondition(
-        () => document.querySelector('ms-edit-function-declarations-dialog'),
-        3500,
-        80
+      // 3. Write AgentDock Local Windows Bridge instructions into System instructions
+      const finalPrompt = mergeAgentDockSystemInstruction(sysTa.value, promptRes.prompt);
+      const writeDiag = await writeAngularTextarea(
+        sysTa,
+        finalPrompt,
+        val => val.includes(AI_STUDIO_BRIDGE_MARKER) && Math.abs(val.length - finalPrompt.length) <= 64
       );
-      if (!dialog) {
-        throw new Error('未能打开 Function declarations 编辑弹窗');
-      }
-
-      // Wait for MatDialog open animation, FocusTrap, and NgModel initial async writeValue microtask to settle
-      await sleepMs(260);
-      await ensureCodeEditorTab(dialog);
-
-      // 4. Find Code Editor <textarea>
-      const editorTextarea = await waitForCondition(() => findCodeEditorTextarea(dialog), 2500, 80);
-      if (!editorTextarea) {
-        throw new Error('未找到 Code Editor 输入框');
-      }
-
-      // On automatic check: if Code Editor ALREADY contains valid persisted tools, keep them without overwriting!
-      if (isAuto) {
-        const existingRaw = (editorTextarea.value || '').trim();
-        if (existingRaw.startsWith('[')) {
-          try {
-            const existingParsed = JSON.parse(existingRaw);
-            if (Array.isArray(existingParsed) && existingParsed.length > 0) {
-              const closeExisting = dialog.querySelector('button[aria-label="close"][matdialogclose], button[aria-label="close"]');
-              if (closeExisting) closeExisting.click();
-              await waitForCondition(() => !document.querySelector('ms-edit-function-declarations-dialog'), 2000, 80);
-              if (enableAutoRun && !state.autoRun) {
-                state.autoRun = true;
-                state.halted = false;
-                state.autoSteps = 0;
-                await sendBg({ type: 'SET_AUTO_RUN', autoRun: true }).catch(() => {});
-              }
-              state.lastMountError = '';
-              state.aiStudioVerifiedCount = existingParsed.length;
-              state.aiStudioFnActive = true;
-              state.statusText = `AI Studio 已就绪！检测到已挂载 ${existingParsed.length} 个本机工具${state.autoRun ? '并开启自动执行' : ''}。`;
-              return true;
-            }
-          } catch {}
-        }
-      }
-
-      // 5. Write declarations into Code Editor and STAY on Code Editor (never switch to Visual Editor before Save!)
-      const writeDiag = await writeAngularTextarea(editorTextarea, fnRes.json);
       if (!writeDiag.ok) {
-        throw new Error(`未能写入 Code Editor (ro=${writeDiag.wasReadonly}, dirty=${writeDiag.dirty}, len=${writeDiag.len})`);
+        throw new Error(`未能写入 System instructions (dirty=${writeDiag.dirty}, len=${writeDiag.len})`);
       }
 
-      // 6. Click Save directly while Code Editor (tab index 0) is active
-      const saveBtn = await waitForCondition(() => {
-        const btn = dialog.querySelector(
-          'button[aria-label="Save the current function declarations"], mat-dialog-actions button.ms-button-primary, mat-dialog-actions button[type="submit"]'
+      // Wait for Angular [(ngModel)] ngModelChange -> kNc to commit to prompt state before closing sliding panel
+      await sleepMs(260);
+      const committedBeforeClose = (sysTa.value || '').includes(AI_STUDIO_BRIDGE_MARKER);
+
+      // 4. Close the sliding right panel overlay (.cdk-overlay-pane.ms-sliding-right-panel-dialog) cleanly if we opened it
+      const closeSlidingPanel = async () => {
+        const closeBtn = document.querySelector(
+          '.ms-sliding-right-panel-dialog button[data-test-close-button], mat-dialog-container button[data-test-close-button], button[data-test-close-button], .ms-sliding-right-panel-dialog button[mat-dialog-close], ms-sliding-right-panel button[aria-label*="Close" i], .ms-sliding-right-panel-dialog button[aria-label*="关闭"]'
         );
-        return btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true' ? btn : null;
-      }, 2500, 80);
-      if (!saveBtn) {
-        throw new Error('未找到可用的 Save 按钮');
-      }
-
-      saveBtn.click();
-      const saveOutcome = await waitForCondition(() => {
-        const curDialog = document.querySelector('ms-edit-function-declarations-dialog');
-        if (!curDialog) return { closed: true };
-        const errEl = curDialog.querySelector('.error, .v3-font-body.error, [role="alert"]');
-        const errText = (errEl?.textContent || '').trim();
-        if (errText && isVisible(errEl)) return { closed: false, error: errText };
-        return null;
-      }, 4000, 80);
-
-      if (!saveOutcome || !saveOutcome.closed) {
-        const errMsg = saveOutcome?.error || '点击 Save 后弹窗未关闭（可能存在 Schema 校验错误）';
-        const cancelBtn = document.querySelector('ms-edit-function-declarations-dialog button[aria-label="close"]');
-        if (cancelBtn) cancelBtn.click();
-        throw new Error(`AI Studio 拒绝保存工具声明：${errMsg}`);
-      }
-
-      // 7. Mandatory post-save persistence verification on Code Editor (without touching Visual Editor!)
-      await sleepMs(300);
-      let persistedCount = 0;
-      const verifyEditBtn = getAiStudioToolControls().editBtn;
-      if (verifyEditBtn && !verifyEditBtn.disabled && verifyEditBtn.getAttribute('aria-disabled') !== 'true') {
-        try {
-          window.localStorage.setItem('makersuite-function-declarations-editor-preference', '0');
-        } catch {}
-        verifyEditBtn.click();
-        const vDialog = await waitForCondition(
-          () => document.querySelector('ms-edit-function-declarations-dialog'),
-          2500,
-          80
-        );
-        if (vDialog) {
-          await ensureCodeEditorTab(vDialog);
-          const vTa = await waitForCondition(() => {
-            const ta = findCodeEditorTextarea(vDialog);
-            return ta && ta.value.trim().startsWith('[') ? ta : null;
-          }, 2200, 80);
-          const rawSaved = (vTa?.value || '').trim();
-          if (rawSaved.startsWith('[')) {
-            try {
-              const parsed = JSON.parse(rawSaved);
-              if (Array.isArray(parsed)) persistedCount = parsed.length;
-            } catch {}
-          }
-          const closeBtn = vDialog.querySelector('button[aria-label="close"][matdialogclose], button[aria-label="close"]');
-          if (closeBtn) closeBtn.click();
-          await waitForCondition(() => !document.querySelector('ms-edit-function-declarations-dialog'), 2000, 80);
+        if (closeBtn && isVisible(closeBtn)) {
+          closeBtn.click();
+          await waitForCondition(() => !findAiStudioSystemTextarea(), 2000, 80);
         }
+      };
+      if (openedDrawer) {
+        await closeSlidingPanel();
       }
 
-      if (persistedCount === 0) {
-        try { await navigator.clipboard.writeText(fnRes.json); } catch {}
+      // 5. Mandatory post-write persistence verification
+      let persisted = false;
+      const cardVerified = await waitForCondition(() => {
+        const { sysCardBtn } = getAiStudioToolControls();
+        if (sysCardBtn && /AgentDock/i.test(sysCardBtn.textContent || '')) return true;
+        const openTa = findAiStudioSystemTextarea();
+        if (openTa && (openTa.value || '').includes(AI_STUDIO_BRIDGE_MARKER)) return true;
+        return false;
+      }, 1600, 80);
+
+      if (cardVerified) {
+        persisted = true;
+      } else if (openedDrawer) {
+        // Reopen once to check actual textarea value (handles custom user prefix truncating card preview)
+        const reopenBtn = getAiStudioToolControls().sysCardBtn;
+        if (reopenBtn) {
+          reopenBtn.click();
+          const vTa = await waitForCondition(findAiStudioSystemTextarea, 2200, 80);
+          persisted = Boolean(vTa && (vTa.value || '').includes(AI_STUDIO_BRIDGE_MARKER));
+          await closeSlidingPanel();
+        }
+      } else {
+        persisted = committedBeforeClose;
+      }
+
+      if (!persisted) {
+        try { await navigator.clipboard.writeText(promptRes.prompt); } catch {}
         state.aiStudioVerifiedCount = 0;
         throw new Error(
-          `保存后复核发现 Code Editor 为空（ro=${writeDiag.wasReadonly}, dirty=${writeDiag.dirty}, len=${writeDiag.len}）。已将 JSON 复制到剪贴板，请手动点右侧 Edit → Ctrl+V → Save。`
+          `写入 System instructions 后复核为空（dirty=${writeDiag.dirty}, len=${writeDiag.len}）。已将桥接指令复制到剪贴板，请手动点右侧 System instructions 粘贴。`
         );
       }
 
-      // 8. Enable Auto-Run so model tool calls execute & return automatically without manual clicks
+      // 6. Enable Auto-Run so agentdock-tool blocks execute & return results automatically
       if (enableAutoRun && !state.autoRun) {
         state.autoRun = true;
         state.halted = false;
@@ -932,19 +949,22 @@
       }
 
       state.lastMountError = '';
-      state.aiStudioVerifiedCount = persistedCount;
-      state.aiStudioFnActive = isAiStudioFunctionCallingActive() || true;
+      state.lastSawThoughtSigError = false;
+      state.aiStudioVerifiedCount = promptRes.toolCount;
+      state.aiStudioBridgeMode = 'system';
+      state.aiStudioFnActive = true;
       const hasOldTurns = Boolean(document.querySelector('ms-chat-turn, [data-turn-role="Model"], [data-turn-role="User"]'));
-      state.statusText = `AI Studio 已就绪！已实测持久化 ${persistedCount} 个本机工具${state.autoRun ? '并开启自动执行' : ''}。${hasOldTurns ? '（若旧对话之前拒绝过，建议新建空白对话直接提问）' : '现在直接提问即可控制电脑。'}`;
+      state.statusText = `AI Studio 已就绪！已通过 System Instructions 稳定接入 ${promptRes.toolCount} 个本机工具${state.autoRun ? '并开启自动执行' : ''}（兼容全系 Gemini 4，彻底绕过 thought_signature 报错）。${hasOldTurns ? '若旧对话曾报红字，建议点上方「+」新建空白对话再提问。' : '现在直接提问即可控制电脑！'}`;
       return true;
     } catch (err) {
       state.aiStudioVerifiedCount = 0;
       state.lastMountError = err.message || String(err);
-      state.statusText = `自动挂载失败：${state.lastMountError}`;
+      state.statusText = `自动接入失败：${state.lastMountError}`;
       if (!isAuto) state.expanded = true;
       return false;
     } finally {
       state.mounting = false;
+      state.aiStudioBridgeMode = isAiStudioBridgeReady() ? 'system' : isAiStudioNativeFcOn() ? 'native' : '';
       state.aiStudioFnActive = isAiStudioFunctionCallingActive();
       renderHud();
     }
@@ -954,13 +974,17 @@
     if (SITE !== 'aistudio') return;
     if (!state.autoAttachAiStudio || !state.connected || !state.hasToken || state.toolCount === 0) return;
     if (state.mounting || state.busy) return;
-    if (isAiStudioFunctionCallingActive() && state.aiStudioVerifiedCount > 0) {
+    if (isAiStudioBridgeReady()) {
+      state.aiStudioBridgeMode = 'system';
       state.aiStudioFnActive = true;
+      if (state.aiStudioVerifiedCount === 0) {
+        state.aiStudioVerifiedCount = state.selectedToolCount || state.toolCount;
+      }
       return;
     }
     if (!isAiStudioEmptyNewChat()) return;
-    const { fnSwitch } = getAiStudioToolControls();
-    if (!fnSwitch) return;
+    const { sysCardBtn } = getAiStudioToolControls();
+    if (!sysCardBtn && !findAiStudioSystemTextarea()) return;
     const key = `${location.pathname}${location.search}`;
     if (state.autoAttachAttemptedUrls.has(key)) return;
     state.autoAttachAttemptedUrls.add(key);
@@ -976,8 +1000,10 @@
       state.selectedToolCount = res.selectedToolCount || 0;
       if (res.toolsError) {
         state.statusText = `在线 (v${state.version}) · ${res.toolsError}`;
-      } else if (SITE === 'aistudio' && !isAiStudioFunctionCallingActive()) {
-        state.statusText = `本机 AgentDock v${state.version} 在线（${state.selectedToolCount}/${state.toolCount} 工具），但本页尚未启用 Function Calling，点下方「一键挂载」即可。`;
+      } else if (SITE === 'aistudio' && !isAiStudioBridgeReady()) {
+        state.statusText = isAiStudioNativeFcOn()
+          ? `本机 AgentDock v${state.version} 在线（${state.selectedToolCount}/${state.toolCount} 工具）。当前页面仍开着易报 thought_signature 的原生 Function Calling，点下方「一键接入」即可切换为稳定的 System Instructions 模式。`
+          : `本机 AgentDock v${state.version} 在线（${state.selectedToolCount}/${state.toolCount} 工具），本页尚未接入 System Instructions，点下方「一键接入」即可。`;
       } else {
         state.statusText = `已连本机 AgentDock v${state.version}（${state.selectedToolCount}/${state.toolCount} 工具）`;
       }
@@ -988,7 +1014,7 @@
     await refreshContentState();
     renderHud();
     maybeAutoAttachAiStudio();
-    // Pick up any unanswered native Function Call cards already waiting on the page after reload
+    // Pick up any unanswered tool blocks or native Function Call cards already waiting on the page after reload
     if (SITE === 'aistudio') {
       scanForToolCalls(false);
     }
@@ -1088,9 +1114,11 @@
     const hasTurns =
       SITE === 'aistudio' &&
       Boolean(document.querySelector('ms-chat-turn, [data-turn-role="Model"], [data-turn-role="User"]'));
+    const sysReady = SITE === 'aistudio' && isAiStudioBridgeReady();
+    const legacyNativeReady = SITE === 'aistudio' && hasTurns && isAiStudioNativeFcOn();
     const aiReady =
       SITE !== 'aistudio' ||
-      (state.aiStudioFnActive && (state.aiStudioVerifiedCount > 0 || hasTurns) && !state.lastMountError);
+      ((sysReady || legacyNativeReady) && !state.lastMountError && !state.lastSawThoughtSigError);
     const dotClass = !state.connected || state.lastMountError
       ? 'err'
       : !state.hasToken || state.toolCount === 0 || !aiReady
@@ -1103,14 +1131,14 @@
         state.connected &&
         state.hasToken &&
         state.toolCount > 0 &&
-        (!state.aiStudioFnActive || (!hasTurns && state.aiStudioVerifiedCount === 0) || Boolean(state.lastMountError));
+        (!aiReady || Boolean(state.lastMountError));
       const pillLabel = !state.connected
         ? 'AgentDock 离线'
         : state.lastMountError
-          ? 'AgentDock · 挂载失败'
+          ? 'AgentDock · 接入失败'
           : needMount
-            ? `AgentDock v${esc(state.version)} · 未挂载`
-            : SITE === 'aistudio' && state.aiStudioFnActive
+            ? `AgentDock v${esc(state.version)} · 待接入`
+            : SITE === 'aistudio' && aiReady
               ? `AgentDock 已就绪 (${state.aiStudioVerifiedCount || state.selectedToolCount || state.toolCount})`
               : `AgentDock ${state.version ? `v${esc(state.version)}` : ''}`;
 
@@ -1118,7 +1146,7 @@
         <div class="pill" id="openBtn" title="打开 AgentDock 本机控制面板">
           <span class="dot ${dotClass}"></span>
           <span>${pillLabel}</span>
-          ${needMount ? `<button class="pill-action" id="quickMountBtn" ${state.mounting ? 'disabled' : ''}>${state.mounting ? '挂载中...' : '⚡ 一键挂载'}</button>` : ''}
+          ${needMount ? `<button class="pill-action" id="quickMountBtn" ${state.mounting ? 'disabled' : ''}>${state.mounting ? '接入中...' : '⚡ 一键接入'}</button>` : ''}
           ${state.pendingQueue.length > 0 ? `<span class="count">${state.pendingQueue.length}</span>` : ''}
         </div>
       `;
@@ -1178,15 +1206,15 @@
         ? `<button class="primary full-btn" id="mountAiStudioBtn" ${state.mounting ? 'disabled' : ''}>
              ${
                state.mounting
-                 ? '⏳ 正在自动配置 AI Studio...'
-                 : state.aiStudioFnActive && state.aiStudioVerifiedCount > 0
-                   ? `🔄 重新挂载 ${state.selectedToolCount || state.toolCount} 个工具到本页 AI Studio`
-                   : `⚡ 一键接入本页 AI Studio（自动挂载 ${state.selectedToolCount || state.toolCount} 工具 + 开自动执行）`
+                 ? '⏳ 正在自动接入 AI Studio...'
+                 : sysReady
+                   ? `🔄 重新写入 System Instructions（${state.selectedToolCount || state.toolCount} 个工具）`
+                   : `⚡ 一键接入本页 AI Studio（写入 System Instructions + 开自动执行）`
              }
            </button>
            <label class="toggle">
              <input type="checkbox" id="autoAttachChk" ${state.autoAttachAiStudio ? 'checked' : ''} />
-             <span>AI Studio 新对话自动挂载全部本机工具</span>
+             <span>AI Studio 新对话自动接入（免 thought_signature 报错）</span>
            </label>`
         : '';
 
@@ -1216,7 +1244,7 @@
         </div>
 
         <div class="grid">
-          <button id="injectPromptBtn">📋 注入控制提示词</button>
+          <button id="injectPromptBtn">${SITE === 'aistudio' ? '📋 填入配置测试提问' : '📋 注入控制提示词'}</button>
           <button id="copyFnBtn">🧩 复制函数 JSON</button>
           <button id="selfTestBtn">🧪 本机环境自检</button>
           <button id="scanNowBtn">🔍 扫描当前回复</button>
@@ -1258,27 +1286,20 @@
     shadow.getElementById('injectPromptBtn')?.addEventListener('click', async () => {
       try {
         if (SITE === 'aistudio' && state.connected && state.hasToken && state.toolCount > 0) {
-          if (!state.aiStudioFnActive || state.aiStudioVerifiedCount === 0) {
+          if (!isAiStudioBridgeReady()) {
             const mounted = await mountAiStudioTools({ enableAutoRun: true, isAuto: false });
             if (!mounted) return;
           }
-          const nativeSysInstruction =
-            'You are connected to the user\'s native Windows PC via AgentDock Function Calling tools (no Docker/Linux isolation; default runtime="windows"). Whenever the user asks about their computer, hardware, files, directories, git repos, or commands, directly invoke the declared Function Calling tools (e.g., agentdock_context, exec_command, list_dir, read_file, search_text, file_edit) and answer from the real returned outputs.';
-          const sysTa = document.querySelector(
-            'ms-system-instructions textarea, textarea[aria-label*="System instructions" i]'
-          );
-          if (sysTa && isVisible(sysTa) && !(sysTa.value || '').trim()) {
-            setInputValue(sysTa, nativeSysInstruction);
-          }
           const inp = findPromptInput();
           const curVal = (inp?.value ?? inp?.textContent ?? '').trim();
-          const nativeTestPrompt = '测试你能否连接我的本地计算机：请直接调用已挂载的 Function Calling 本机工具（如 agentdock_context 和 exec_command），读取并输出我的 Windows 计算机配置。';
-          if (inp && (!curVal || curVal.includes('【本机协作格式约定】'))) {
-            setInputValue(inp, nativeTestPrompt);
-            state.statusText = `AI Studio 原生 Function Calling 已挂载（${state.aiStudioVerifiedCount} 个工具）！已填入测试提问，请点输入框右侧 Run（或按 Ctrl+Enter，注意不要点 Add）。`;
+          const testPrompt = '输出一下我的计算机配置';
+          if (inp && (!curVal || curVal.includes('【本机协作格式约定】') || curVal.includes('Function Calling'))) {
+            setInputValue(inp, testPrompt);
+            state.statusText = `System Instructions 桥接已就绪（${state.aiStudioVerifiedCount || state.selectedToolCount} 个工具）！已填入测试提问，按 Ctrl+Enter 或点 Run 即可自动执行并用中文回复。`;
           } else {
-            await navigator.clipboard.writeText(nativeSysInstruction);
-            state.statusText = `AI Studio 原生 Function Calling 已就绪（${state.aiStudioVerifiedCount} 个工具），无需代码块中转，直接提问并按 Ctrl+Enter 即可！（系统指令已复制到剪贴板）`;
+            const sysRes = await sendBg({ type: 'GET_SYSTEM_PROMPT', mode: 'system' });
+            await navigator.clipboard.writeText(sysRes.prompt);
+            state.statusText = `System Instructions 桥接已就绪（${sysRes.toolCount} 个工具），直接提问按 Ctrl+Enter 即可！（完整系统指令已复制到剪贴板）`;
           }
           renderHud();
           return;
@@ -1301,7 +1322,7 @@
       try {
         const res = await sendBg({ type: 'GET_AI_STUDIO_JSON' });
         await navigator.clipboard.writeText(res.json);
-        state.statusText = `已复制 ${res.count} 个函数声明 JSON！请在 AI Studio 右侧开启 Function calling → Edit 粘贴。`;
+        state.statusText = `已复制 ${res.count} 个备用函数声明 JSON（仅推荐 Gemini 3.x；Gemini 4 请使用上方 System Instructions 一键接入以避开 thought_signature 报错）。`;
       } catch (err) {
         state.statusText = `导出失败：${err.message}`;
       }
@@ -1364,7 +1385,14 @@
     return /Model isn't available right now/i.test(lastTurn?.textContent || '');
   }
 
-  // Watch AI Studio SPA navigation, model switching & Function calling switch state in real time
+  function hasAiStudioThoughtSignatureBanner() {
+    const targets = [
+      ...document.querySelectorAll('ms-chat-turn, .model-prompt-container, [data-turn-role="Model"], [role="alert"], .mat-mdc-snack-bar-container, .error-message'),
+    ];
+    return targets.some(el => /missing a thought_signature/i.test(el?.textContent || ''));
+  }
+
+  // Watch AI Studio SPA navigation, model switching & bridge state in real time
   if (SITE === 'aistudio') {
     state.lastObservedModel = getAiStudioSelectedModelText();
     setInterval(() => {
@@ -1377,15 +1405,33 @@
         state.lastObservedUrl = location.href;
         state.aiStudioVerifiedCount = 0;
         state.lastSawModelUnavailable = false;
+        state.lastSawThoughtSigError = false;
         if (modelChanged || /\/prompts\/new_chat\b/i.test(location.pathname)) {
           state.autoAttachAttemptedUrls.delete(`${location.pathname}${location.search}`);
         }
       }
+      const sysReady = isAiStudioBridgeReady();
+      const nextMode = sysReady ? 'system' : isAiStudioNativeFcOn() ? 'native' : '';
       const fnActive = isAiStudioFunctionCallingActive();
-      if (fnActive !== state.aiStudioFnActive) {
+      if (fnActive !== state.aiStudioFnActive || nextMode !== state.aiStudioBridgeMode) {
         state.aiStudioFnActive = fnActive;
-        if (!fnActive) state.aiStudioVerifiedCount = 0;
+        state.aiStudioBridgeMode = nextMode;
+        if (sysReady && state.aiStudioVerifiedCount === 0) {
+          state.aiStudioVerifiedCount = state.selectedToolCount || state.toolCount;
+        } else if (!fnActive) {
+          state.aiStudioVerifiedCount = 0;
+        }
         renderHud();
+      }
+      const thoughtSigNow = hasAiStudioThoughtSignatureBanner();
+      if (thoughtSigNow && !state.lastSawThoughtSigError) {
+        state.lastSawThoughtSigError = true;
+        state.statusText =
+          '检测到 Google AI Studio 的 Gemini 4 原生 Function Calling 已知前端 Bug（missing thought_signature）。请点击页面上方「+」新建空白对话，本扩展 v1.1.0 会自动改用 System Instructions 稳定模式，彻底绕过该报错！';
+        state.expanded = true;
+        renderHud();
+      } else if (!thoughtSigNow && state.lastSawThoughtSigError) {
+        state.lastSawThoughtSigError = false;
       }
       const unavailableNow = hasAiStudioModelUnavailableBanner();
       if (unavailableNow && !state.lastSawModelUnavailable) {
@@ -1397,7 +1443,7 @@
       } else if (!unavailableNow && state.lastSawModelUnavailable) {
         state.lastSawModelUnavailable = false;
       }
-      if (urlChanged || modelChanged || !fnActive) {
+      if (urlChanged || modelChanged || !sysReady) {
         maybeAutoAttachAiStudio();
       }
     }, 1500);
