@@ -77,22 +77,26 @@
 
   function isModelStreaming() {
     if (SITE === 'aistudio') {
-      const stopBtn = document.querySelector(
-        'button[aria-label*="Stop" i], button[aria-label*="停止" i], ms-run-button button.stoppable'
+      // IMPORTANT: Never use substring `button[aria-label*="Stop" i]`!
+      // Every active Function Call card in edit mode renders `<button aria-label="Stop editing">` (`[✓]`),
+      // and code blocks render `aria-label="Stop preview"`, which would falsely report streaming forever!
+      const exactStop = document.querySelector(
+        'ms-run-button button[aria-label="Stop" i], button[aria-label="Stop generating" i], button[aria-label="停止生成"]'
       );
-      if (stopBtn && isVisible(stopBtn) && !stopBtn.disabled) return true;
+      if (exactStop && isVisible(exactStop) && !exactStop.disabled) return true;
       const spinEl = document.querySelector('ms-run-button .spin');
       if (spinEl && isVisible(spinEl)) return true;
       const runBtns = document.querySelectorAll('ms-run-button button');
       for (const btn of runBtns) {
-        if (isVisible(btn) && !btn.disabled && /\bstop\b|停止/i.test(btn.textContent || '')) {
+        const txt = (btn.textContent || '').trim();
+        if (isVisible(btn) && !btn.disabled && (/^stop$/i.test(txt) || txt === '停止')) {
           return true;
         }
       }
       return false;
     }
     const stopBtn = document.querySelector(
-      'button[aria-label*="Stop" i], button[aria-label*="停止" i], .stop-icon'
+      'button[aria-label="Stop response" i], button[aria-label="Stop" i], button[aria-label="停止回答"], button[aria-label="停止"], .stop-icon'
     );
     return Boolean(stopBtn && isVisible(stopBtn));
   }
@@ -314,17 +318,35 @@
       }
     }
 
-    // Detect AI Studio native Function Call cards waiting for a response (verified live DOM selectors)
-    if (SITE === 'aistudio') {
-      const fnContainers = document.querySelectorAll('ms-function-call-chunk');
+    // Detect AI Studio native Function Call cards waiting for a response.
+    // IMPORTANT: Do NOT skip unanswered ms-function-call-chunk cards on bootstrapOnly (answered historical cards already have non-empty responseInput.value),
+    // and batch ALL unanswered sibling cards into ONE atomic item so we fill all responses and click `Send` ONLY on the LAST card
+    // (clicking `Send` on a non-last card in AI Studio triggers `fPh`, which deletes subsequent parallel cards!).
+    if (SITE === 'aistudio' && !bootstrapOnly) {
+      const fnContainers = document.querySelectorAll('ms-function-call-chunk, ms-applet-function-call-chunk');
+      const batchCalls = [];
+      let reopenedEditMode = false;
+
       for (const box of fnContainers) {
         if (isInsideUserTurn(box)) continue;
         const responseInput = box.querySelector(
-          '.function-response-input input, form.input-form input[aria-label*="function response" i], form.input-form input[placeholder*="function response" i], form.input-form input[type="text"], form.input-form textarea'
+          '.function-response-input input, ms-input-field input, form.input-form input[aria-label*="function response" i], form.input-form input[placeholder*="function response" i], form.input-form input, form.input-form textarea'
         );
-        if (!responseInput || !isVisible(responseInput)) continue;
+        if (!responseInput) continue;
         const currentVal = (responseInput.value ?? responseInput.textContent ?? '').trim();
         if (currentVal && currentVal !== '{}' && currentVal !== '{\n}') continue;
+
+        // If user accidentally clicked `[✓]` ("Stop editing") on an unanswered card, re-enable edit mode first
+        if (responseInput.disabled) {
+          const turnWrap = box.closest('.chat-turn-container, ms-chat-turn') || box.parentElement;
+          const editToggle = turnWrap?.querySelector('button[aria-label="Edit"]');
+          if (editToggle && !editToggle.disabled) {
+            editToggle.click();
+            reopenedEditMode = true;
+          }
+          continue;
+        }
+        if (!responseInput.isConnected || window.getComputedStyle(responseInput).display === 'none') continue;
 
         const titleEl = box.querySelector('ms-code-block .title-text, mat-panel-title .title-text, .mat-expansion-panel-header-title .title-text, .title-text');
         let toolName = (titleEl?.textContent || '').trim();
@@ -349,16 +371,28 @@
         if (hasSeenOnNode(box, hash)) continue;
         markSeenOnNode(box, hash);
 
-        if (!bootstrapOnly) {
-          state.pendingQueue.push({
-            id: `${hash}-${state.nextItemSeq++}`,
-            kind: 'function-call',
-            calls: [{ tool: toolName, arguments: args }],
-            responseInput,
-            container: box,
-          });
-          added++;
-        }
+        batchCalls.push({
+          tool: toolName,
+          arguments: args,
+          responseInput,
+          container: box,
+        });
+      }
+
+      if (reopenedEditMode) {
+        setTimeout(() => scanForToolCalls(false), 260);
+      }
+
+      if (batchCalls.length > 0) {
+        const batchHash = `fnbatch-${stableHash(batchCalls.map(c => c.tool).join('+'))}`;
+        state.pendingQueue.push({
+          id: `${batchHash}-${state.nextItemSeq++}`,
+          kind: 'function-call',
+          calls: batchCalls,
+          responseInput: batchCalls[batchCalls.length - 1].responseInput,
+          container: batchCalls[batchCalls.length - 1].container,
+        });
+        added++;
       }
     }
 
@@ -396,38 +430,79 @@
           ok: !res.isError,
           elapsedMs: res.elapsedMs,
           output: res.text,
+          responseInput: call.responseInput || item.responseInput,
+          container: call.container || item.container,
         });
       }
 
-      if (item.kind === 'function-call' && item.responseInput && document.contains(item.responseInput)) {
-        // AI Studio's function response input is <input type="text">, so compact single-line JSON avoids newline stripping!
-        const payloadObj = results.length === 1
-          ? { ok: results[0].ok, result: results[0].output }
-          : { results };
-        const payload = JSON.stringify(payloadObj);
-        setInputValue(item.responseInput, payload);
+      const liveFnCards =
+        item.kind === 'function-call'
+          ? results.filter(r => r.responseInput && document.contains(r.responseInput))
+          : [];
+
+      if (item.kind === 'function-call' && liveFnCards.length > 0) {
+        // Fill EVERY parallel Function Call card's <input> first (compact single-line JSON for <input type="text">).
+        for (const card of liveFnCards) {
+          if (card.responseInput.disabled) {
+            const turnWrap = card.container?.closest('.chat-turn-container, ms-chat-turn') || card.container?.parentElement;
+            turnWrap?.querySelector('button[aria-label="Edit"]')?.click();
+            await sleepMs(120);
+          }
+          card.payload = JSON.stringify({ ok: card.ok, result: card.output });
+          setInputValue(card.responseInput, card.payload);
+        }
+
         if (state.autoSubmit) {
-          // ms-function-call-chunk pipes responseControl.valueChanges through debounceTime(300) before enabling submit.
-          // Wait 380ms first, and do NOT spam input events every 150ms (which would reset debounceTime(300)).
-          const trySubmitFnCard = attempt => {
-            const form = item.container?.querySelector('form.input-form') || item.container;
-            const submitBtn =
-              form?.querySelector('button[type="submit"], button[aria-label*="Submit" i], button[aria-label*="Send" i], button:not([aria-expanded])') ||
-              null;
-            if (submitBtn && isVisible(submitBtn) && !submitBtn.disabled && submitBtn.getAttribute('aria-disabled') !== 'true') {
-              submitBtn.click();
+          // Each ms-function-call-chunk pipes valueChanges through debounceTime(300) -> E6() before committing to entities() and enabling its Send button.
+          // Wait until ALL cards in the batch have enabled Send buttons, then click Send ONLY on the LAST card (`this.ia() === true`),
+          // because clicking Send on an earlier card triggers AI Studio's `fPh` which deletes all subsequent parallel cards!
+          const findCardSubmitBtn = card => {
+            const form = card.container?.querySelector('form.input-form') || card.container;
+            return (
+              form?.querySelector(
+                'button[type="submit"], button[aria-label*="Submit" i], button[aria-label*="Send" i], button:not([aria-expanded])'
+              ) || null
+            );
+          };
+          const isBtnReady = btn =>
+            Boolean(
+              btn &&
+              btn.isConnected &&
+              window.getComputedStyle(btn).display !== 'none' &&
+              !btn.disabled &&
+              btn.getAttribute('aria-disabled') !== 'true'
+            );
+
+          const trySubmitFnBatch = attempt => {
+            const btns = liveFnCards.map(findCardSubmitBtn);
+            const allReady = btns.every(isBtnReady);
+            const lastBtn = btns[btns.length - 1];
+
+            if (allReady && lastBtn) {
+              lastBtn.click();
               return;
             }
-            if (attempt === 5 && document.contains(item.responseInput)) {
-              setInputValue(item.responseInput, payload);
-              setTimeout(() => trySubmitFnCard(attempt + 1), 380);
-              return;
+            if (attempt === 5) {
+              let retried = false;
+              liveFnCards.forEach((card, idx) => {
+                if (!isBtnReady(btns[idx]) && document.contains(card.responseInput)) {
+                  setInputValue(card.responseInput, card.payload);
+                  retried = true;
+                }
+              });
+              if (retried) {
+                setTimeout(() => trySubmitFnBatch(attempt + 1), 380);
+                return;
+              }
             }
-            if (attempt < 10) {
-              setTimeout(() => trySubmitFnCard(attempt + 1), 180);
+            if (attempt < 12) {
+              setTimeout(() => trySubmitFnBatch(attempt + 1), 180);
+            } else if (isBtnReady(lastBtn)) {
+              // Final fallback: if last card is ready, submit it
+              lastBtn.click();
             }
           };
-          setTimeout(() => trySubmitFnCard(0), 380);
+          setTimeout(() => trySubmitFnBatch(0), 380);
         }
       } else {
         const replyBlock = results
@@ -913,6 +988,10 @@
     await refreshContentState();
     renderHud();
     maybeAutoAttachAiStudio();
+    // Pick up any unanswered native Function Call cards already waiting on the page after reload
+    if (SITE === 'aistudio') {
+      scanForToolCalls(false);
+    }
   }
 
   // ---- Shadow DOM Floating HUD ----
@@ -1006,9 +1085,12 @@
   }
 
   function renderHud() {
+    const hasTurns =
+      SITE === 'aistudio' &&
+      Boolean(document.querySelector('ms-chat-turn, [data-turn-role="Model"], [data-turn-role="User"]'));
     const aiReady =
       SITE !== 'aistudio' ||
-      (state.aiStudioFnActive && state.aiStudioVerifiedCount > 0 && !state.lastMountError);
+      (state.aiStudioFnActive && (state.aiStudioVerifiedCount > 0 || hasTurns) && !state.lastMountError);
     const dotClass = !state.connected || state.lastMountError
       ? 'err'
       : !state.hasToken || state.toolCount === 0 || !aiReady
@@ -1021,7 +1103,7 @@
         state.connected &&
         state.hasToken &&
         state.toolCount > 0 &&
-        (!state.aiStudioFnActive || state.aiStudioVerifiedCount === 0 || Boolean(state.lastMountError));
+        (!state.aiStudioFnActive || (!hasTurns && state.aiStudioVerifiedCount === 0) || Boolean(state.lastMountError));
       const pillLabel = !state.connected
         ? 'AgentDock 离线'
         : state.lastMountError
@@ -1029,7 +1111,7 @@
           : needMount
             ? `AgentDock v${esc(state.version)} · 未挂载`
             : SITE === 'aistudio' && state.aiStudioFnActive
-              ? `AgentDock 已就绪 (${state.aiStudioVerifiedCount})`
+              ? `AgentDock 已就绪 (${state.aiStudioVerifiedCount || state.selectedToolCount || state.toolCount})`
               : `AgentDock ${state.version ? `v${esc(state.version)}` : ''}`;
 
       rootEl.innerHTML = `
@@ -1059,7 +1141,7 @@
           <strong>⚡ ${esc(item.calls.map(c => c.tool).join(' + '))}</strong>
           <span style="color:#8b949e;font-size:11px;">${item.kind === 'function-call' ? 'Function Call' : 'Tool Block'}</span>
         </div>
-        <pre>${esc(JSON.stringify(item.calls, null, 2))}</pre>
+        <pre>${esc(JSON.stringify(item.calls.map(({ tool, arguments: a }) => ({ tool, arguments: a })), null, 2))}</pre>
         <div class="row">
           <button class="primary small" data-exec="${idx}" ${state.busy ? 'disabled' : ''}>执行并回传结果</button>
           <button class="small" data-skip="${idx}">忽略</button>
