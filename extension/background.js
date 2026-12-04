@@ -13,7 +13,7 @@ const DEFAULT_CONFIG = {
   autoRun: false,
   autoSubmit: true,
   autoAttachAiStudio: true,
-  maxAutoSteps: 10,
+  maxAutoSteps: 30,
   maxOutputChars: 16000,
 };
 
@@ -24,7 +24,14 @@ let cachedTools = [];
 let executionHistory = [];
 
 async function loadConfig() {
-  const stored = await chrome.storage.local.get(Object.keys(DEFAULT_CONFIG));
+  const stored = await chrome.storage.local.get([...Object.keys(DEFAULT_CONFIG), 'autoStepsCapV2']);
+  // v1.1.1 migration: the old default cap (10 consecutive auto steps) was too low for real multi-step tasks
+  // and silently paused AI Studio loops. Raise legacy default 10 -> 30 exactly once.
+  if (!stored.autoStepsCapV2) {
+    if (stored.maxAutoSteps === undefined || Number(stored.maxAutoSteps) === 10) stored.maxAutoSteps = 30;
+    await chrome.storage.local.set({ maxAutoSteps: stored.maxAutoSteps, autoStepsCapV2: true });
+  }
+  delete stored.autoStepsCapV2;
   return { ...DEFAULT_CONFIG, ...stored };
 }
 
@@ -45,7 +52,7 @@ function sanitizeConfigForContent(cfg) {
     autoRun: Boolean(cfg.autoRun),
     autoSubmit: Boolean(cfg.autoSubmit),
     autoAttachAiStudio: cfg.autoAttachAiStudio !== false,
-    maxAutoSteps: Number(cfg.maxAutoSteps) || 10,
+    maxAutoSteps: Number(cfg.maxAutoSteps) || 30,
     maxOutputChars: Number(cfg.maxOutputChars) || 16000,
   };
 }
@@ -126,7 +133,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         autoRun: Boolean(message.config?.autoRun),
         autoSubmit: message.config?.autoSubmit !== false,
         autoAttachAiStudio: message.config?.autoAttachAiStudio !== false,
-        maxAutoSteps: Math.max(1, Math.min(50, Number(message.config?.maxAutoSteps) || 10)),
+        maxAutoSteps: Math.max(1, Math.min(200, Number(message.config?.maxAutoSteps) || 30)),
         maxOutputChars: Math.max(2000, Math.min(64000, Number(message.config?.maxOutputChars) || 16000)),
       };
       // Validate loopback-only target for safety

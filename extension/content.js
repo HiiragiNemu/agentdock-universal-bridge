@@ -15,7 +15,9 @@
     autoRun: false,
     autoSubmit: true,
     autoAttachAiStudio: true,
-    maxAutoSteps: 10,
+    maxAutoSteps: 30,
+    haltReason: '', // 'cap' (consecutive auto-step limit) | 'manual' (emergency stop)
+    lastRealUserTurnCount: 0,
     autoSteps: 0,
     busy: false,
     mounting: false,
@@ -296,6 +298,27 @@
     );
     let added = 0;
 
+    // Detect if the user sent a brand-new real message (not an <agentdock_result> auto-reply):
+    // automatically reset consecutive auto-step counter & lift cap-induced pause regardless of how they sent it!
+    const realUserTurns = [...document.querySelectorAll('[data-turn-role="User"], user-query')].filter(
+      el => !String(el.textContent || '').includes('<agentdock_result')
+    ).length;
+    if (bootstrapOnly) {
+      state.lastRealUserTurnCount = realUserTurns;
+    } else if (realUserTurns > state.lastRealUserTurnCount) {
+      state.lastRealUserTurnCount = realUserTurns;
+      state.autoSteps = 0;
+      if (state.halted && state.haltReason === 'cap') {
+        state.halted = false;
+        state.haltReason = '';
+      }
+      if (state.pendingQueue.length > 0) {
+        state.pendingQueue = [];
+      }
+    }
+
+    const batchFencedCalls = [];
+    const batchFencedHashes = [];
     for (const codeEl of codeNodes) {
       if (isInsideUserTurn(codeEl)) continue;
       // Skip AI Studio native function-call argument blocks and private Thought accordion drafts!
@@ -328,9 +351,14 @@
       markSeenOnNode(blockContainer, hash);
 
       if (!bootstrapOnly) {
-        state.pendingQueue.push({ id: `${hash}-${state.nextItemSeq++}`, kind: 'fenced', calls });
-        added++;
+        batchFencedCalls.push(...calls);
+        batchFencedHashes.push(hash);
       }
+    }
+    if (batchFencedCalls.length > 0) {
+      const batchId = `${batchFencedHashes[0]}-${state.nextItemSeq++}`;
+      state.pendingQueue.push({ id: batchId, kind: 'fenced', calls: batchFencedCalls });
+      added++;
     }
 
     // Detect AI Studio native Function Call cards waiting for a response.
@@ -423,7 +451,8 @@
     if (state.busy) return;
     if (isAuto && state.autoSteps >= state.maxAutoSteps) {
       state.halted = true;
-      state.statusText = `已达到自动步数上限 (${state.maxAutoSteps})，已暂停等待人工确认。`;
+      state.haltReason = 'cap';
+      state.statusText = `本轮已连续自动执行 ${state.maxAutoSteps} 步，为安全起见已暂停（${state.pendingQueue.length} 个待执行）。点「▶ 继续执行」即可接着跑；你发送新消息时也会自动重置计数。`;
       renderHud();
       return;
     }
@@ -571,8 +600,16 @@
     } finally {
       state.busy = false;
       renderHud();
-      // Drain remaining parallel/queued calls automatically when autoRun is enabled
-      if (isAuto && state.autoRun && !state.halted && state.pendingQueue.length > 0 && state.autoSteps < state.maxAutoSteps) {
+      // Drain remaining queued calls only when we did NOT just trigger a new model turn (avoid colliding with streaming!)
+      const justSubmittedFencedTurn = item.kind === 'fenced' && state.autoSubmit;
+      if (
+        !justSubmittedFencedTurn &&
+        isAuto &&
+        state.autoRun &&
+        !state.halted &&
+        state.pendingQueue.length > 0 &&
+        state.autoSteps < state.maxAutoSteps
+      ) {
         setTimeout(() => void processNextPending(true), 450);
       }
     }
@@ -583,6 +620,64 @@
     await executePendingItem(state.pendingQueue[0], isAuto);
   }
 
+  function resumeAutoRun() {
+    state.halted = false;
+    state.haltReason = '';
+    state.autoSteps = 0;
+    state.statusText = state.pendingQueue.length > 0
+      ? `已恢复自动执行，正在继续处理 ${state.pendingQueue.length} 个待执行工具...`
+      : '已恢复自动执行并重置步数计数。';
+    renderHud();
+    if (state.autoRun && state.pendingQueue.length > 0) void processNextPending(true);
+  }
+
+  // A genuine (user-typed) new message starts a fresh task turn:
+  // reset the consecutive auto-step counter, lift a cap-induced pause and drop stale queued blocks from older turns.
+  // Our own synthetic submits (isTrusted === false) and <agentdock_result> replies never trigger this.
+  function handleGenuineUserSend({ allowEmpty = false } = {}) {
+    if (!allowEmpty) {
+      const inp = findPromptInput();
+      const val = String(inp?.value ?? inp?.textContent ?? '').trim();
+      if (!val || val.includes('<agentdock_result')) return;
+    }
+    const hadStale = state.pendingQueue.length;
+    state.autoSteps = 0;
+    state.pendingQueue = [];
+    if (state.halted && state.haltReason === 'cap') {
+      state.halted = false;
+      state.haltReason = '';
+    }
+    if (hadStale) state.statusText = `检测到你发送了新消息：已重置自动步数并清理 ${hadStale} 个旧的待执行块。`;
+    renderHud();
+  }
+
+  const USER_SEND_BUTTON_SELECTOR =
+    SITE === 'aistudio'
+      ? 'ms-run-button button, button[aria-label="Run" i], button[aria-label*="Rerun" i], button[aria-label*="重新运行"]'
+      : 'button[aria-label*="Send" i], button[aria-label*="发送"], button.send-button';
+  document.addEventListener(
+    'click',
+    e => {
+      if (!e.isTrusted) return;
+      const btn = e.target?.closest?.(USER_SEND_BUTTON_SELECTOR);
+      if (!btn || btn.closest('#agentdock-bridge-host')) return;
+      const isRerun = /rerun|重新运行/i.test(btn.getAttribute('aria-label') || '');
+      handleGenuineUserSend({ allowEmpty: isRerun });
+    },
+    true
+  );
+  document.addEventListener(
+    'keydown',
+    e => {
+      if (!e.isTrusted || e.key !== 'Enter' || e.isComposing) return;
+      if (SITE === 'aistudio' ? !(e.ctrlKey || e.metaKey) : e.shiftKey) return;
+      const inp = findPromptInput();
+      if (!inp || !(e.target === inp || inp.contains(e.target))) return;
+      handleGenuineUserSend();
+    },
+    true
+  );
+
   async function refreshContentState() {
     try {
       const res = await sendBg({ type: 'GET_CONTENT_STATE' });
@@ -590,7 +685,7 @@
       state.autoRun = Boolean(res.config?.autoRun);
       state.autoSubmit = res.config?.autoSubmit !== false;
       state.autoAttachAiStudio = res.config?.autoAttachAiStudio !== false;
-      state.maxAutoSteps = Number(res.config?.maxAutoSteps) || 10;
+      state.maxAutoSteps = Number(res.config?.maxAutoSteps) || 30;
       state.toolCount = res.toolCount || 0;
       state.selectedToolCount = res.selectedToolCount || 0;
       state.history = res.history || [];
@@ -1126,7 +1221,9 @@
         : 'ok';
 
     if (!state.expanded) {
+      const pausedWithWork = state.halted && state.pendingQueue.length > 0;
       const needMount =
+        !pausedWithWork &&
         SITE === 'aistudio' &&
         state.connected &&
         state.hasToken &&
@@ -1134,22 +1231,29 @@
         (!aiReady || Boolean(state.lastMountError));
       const pillLabel = !state.connected
         ? 'AgentDock 离线'
-        : state.lastMountError
-          ? 'AgentDock · 接入失败'
-          : needMount
-            ? `AgentDock v${esc(state.version)} · 待接入`
-            : SITE === 'aistudio' && aiReady
-              ? `AgentDock 已就绪 (${state.aiStudioVerifiedCount || state.selectedToolCount || state.toolCount})`
-              : `AgentDock ${state.version ? `v${esc(state.version)}` : ''}`;
+        : pausedWithWork
+          ? `⏸ 自动执行已暂停（${state.pendingQueue.length} 个待执行）`
+          : state.lastMountError
+            ? 'AgentDock · 接入失败'
+            : needMount
+              ? `AgentDock v${esc(state.version)} · 待接入`
+              : SITE === 'aistudio' && aiReady
+                ? `AgentDock 已就绪 (${state.aiStudioVerifiedCount || state.selectedToolCount || state.toolCount})`
+                : `AgentDock ${state.version ? `v${esc(state.version)}` : ''}`;
 
       rootEl.innerHTML = `
         <div class="pill" id="openBtn" title="打开 AgentDock 本机控制面板">
-          <span class="dot ${dotClass}"></span>
+          <span class="dot ${pausedWithWork ? 'warn' : dotClass}"></span>
           <span>${pillLabel}</span>
+          ${pausedWithWork ? '<button class="pill-action" id="resumeBtn">▶ 继续执行</button>' : ''}
           ${needMount ? `<button class="pill-action" id="quickMountBtn" ${state.mounting ? 'disabled' : ''}>${state.mounting ? '接入中...' : '⚡ 一键接入'}</button>` : ''}
-          ${state.pendingQueue.length > 0 ? `<span class="count">${state.pendingQueue.length}</span>` : ''}
+          ${!pausedWithWork && state.pendingQueue.length > 0 ? `<span class="count">${state.pendingQueue.length}</span>` : ''}
         </div>
       `;
+      shadow.getElementById('resumeBtn')?.addEventListener('click', e => {
+        e.stopPropagation();
+        resumeAutoRun();
+      });
       shadow.getElementById('quickMountBtn')?.addEventListener('click', e => {
         e.stopPropagation();
         void mountAiStudioTools({ enableAutoRun: true, isAuto: false });
@@ -1240,7 +1344,7 @@
             <input type="checkbox" id="autoRunChk" ${state.autoRun ? 'checked' : ''} />
             <span>自动执行循环 (${state.autoSteps}/${state.maxAutoSteps})</span>
           </label>
-          <button class="danger small" id="haltBtn">${state.halted ? '已暂停(点击恢复)' : '紧急停止'}</button>
+          <button class="${state.halted ? 'primary' : 'danger'} small" id="haltBtn">${state.halted ? '▶ 继续执行' : '紧急停止'}</button>
         </div>
 
         <div class="grid">
@@ -1250,7 +1354,7 @@
           <button id="scanNowBtn">🔍 扫描当前回复</button>
         </div>
 
-        ${state.pendingQueue.length > 0 ? `<div class="section-title">待执行本机工具 (${state.pendingQueue.length})</div>${pendingHtml}` : ''}
+        ${state.pendingQueue.length > 0 ? `<div class="row"><div class="section-title">待执行本机工具 (${state.pendingQueue.length})</div><button class="small" id="clearQueueBtn">清空队列</button></div>${pendingHtml}` : ''}
 
         ${histHtml ? `<div class="section-title">最近执行记录</div><div class="hist">${histHtml}</div>` : ''}
       </div>
@@ -1278,9 +1382,13 @@
       if (state.autoRun && state.pendingQueue.length > 0) void processNextPending(true);
     });
     shadow.getElementById('haltBtn')?.addEventListener('click', () => {
-      state.halted = !state.halted;
-      if (!state.halted) state.autoSteps = 0;
-      state.statusText = state.halted ? '已紧急暂停自动执行。' : '已恢复执行并重置步数计数。';
+      if (state.halted) {
+        resumeAutoRun();
+        return;
+      }
+      state.halted = true;
+      state.haltReason = 'manual';
+      state.statusText = '已紧急暂停自动执行。';
       renderHud();
     });
     shadow.getElementById('injectPromptBtn')?.addEventListener('click', async () => {
@@ -1348,6 +1456,11 @@
       }
     });
 
+    shadow.getElementById('clearQueueBtn')?.addEventListener('click', () => {
+      state.pendingQueue = [];
+      state.statusText = '已清空待执行队列。';
+      renderHud();
+    });
     shadow.querySelectorAll('[data-exec]').forEach(btn => {
       btn.addEventListener('click', () => {
         const idx = Number(btn.getAttribute('data-exec'));
@@ -1367,7 +1480,7 @@
   // Auto-refresh HUD status immediately when user saves Bearer Token or settings in popup
   try {
     chrome.storage?.onChanged?.addListener((changes, area) => {
-      if (area === 'local' && (changes.token || changes.mcpUrl || changes.preset || changes.autoRun || changes.autoAttachAiStudio)) {
+      if (area === 'local' && (changes.token || changes.mcpUrl || changes.preset || changes.autoRun || changes.autoAttachAiStudio || changes.maxAutoSteps)) {
         void pingHost();
       }
     });
@@ -1401,6 +1514,26 @@
       const modelChanged = Boolean(curModel && state.lastObservedModel && curModel !== state.lastObservedModel);
       if (curModel) state.lastObservedModel = curModel;
 
+      if (urlChanged) {
+        const prevPath = (() => {
+          try { return new URL(state.lastObservedUrl).pathname; } catch { return ''; }
+        })();
+        const isFirstSaveOfNewChat =
+          /\/prompts\/new_chat\b/i.test(prevPath) &&
+          /\/prompts\/[^/]+$/i.test(location.pathname) &&
+          !/\/prompts\/new_chat\b/i.test(location.pathname);
+        if (!isFirstSaveOfNewChat) {
+          state.autoSteps = 0;
+          state.pendingQueue = [];
+          state.lastRealUserTurnCount = [...document.querySelectorAll('[data-turn-role="User"], user-query')].filter(
+            el => !String(el.textContent || '').includes('<agentdock_result')
+          ).length;
+          if (state.haltReason === 'cap') {
+            state.halted = false;
+            state.haltReason = '';
+          }
+        }
+      }
       if (urlChanged || modelChanged) {
         state.lastObservedUrl = location.href;
         state.aiStudioVerifiedCount = 0;
