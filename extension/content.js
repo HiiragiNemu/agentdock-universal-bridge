@@ -1099,7 +1099,7 @@
         await sleepMs(200);
       }
 
-      // 3. Write AgentDock Local Windows Bridge instructions into System instructions
+      // 3. Write OS-aware AgentDock Local Bridge instructions into System instructions
       const finalPrompt = mergeAgentDockSystemInstruction(sysTa.value, promptRes.prompt);
       const writeDiag = await writeAngularTextarea(
         sysTa,

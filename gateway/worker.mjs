@@ -505,7 +505,7 @@ export class UniversalGatewayDO {
       return jsonResp(request, origin, { error: 'unsupported_grant_type' }, 400);
     }
 
-    // Protected MCP Endpoint -> forward directly to native Windows AgentDock (NO Docker!)
+    // Protected MCP Endpoint -> forward directly to native local AgentDock (NO Docker!)
     if (path === '/mcp' || path.startsWith('/mcp/')) {
       const ok = await this._verifyBearer(request);
       if (!ok) {

@@ -19,17 +19,20 @@ async function sendBg(message) {
   return res;
 }
 
+const OS_LABELS = { windows: 'Windows', linux: 'Linux', macos: 'macOS' };
+
 async function refreshStatus() {
   try {
     setStatus('正在连接本机 AgentDock...', '');
     const res = await sendBg({ type: 'PING_AND_LIST' });
     const ver = res.health?.version ? `v${res.health.version}` : '在线';
+    const osLabel = OS_LABELS[res.hostOs] || '';
     if (res.toolsError) {
       setHeaderState('warn', `${ver} · 需令牌`);
       setStatus(`本机 AgentDock ${ver} 在线，但拉取工具失败：${res.toolsError}`, 'warn');
     } else {
-      setHeaderState('ok', `${ver} · ${res.toolCount} 工具`);
-      setStatus(`已连接本机 AgentDock ${ver}（共 ${res.toolCount} 个工具，当前预设启用 ${res.selectedToolCount} 个）`, 'ok');
+      setHeaderState('ok', `${ver} · ${res.toolCount} 工具${osLabel ? ` · ${osLabel}` : ''}`);
+      setStatus(`已连接 ${osLabel || '本机'} AgentDock ${ver}（共 ${res.toolCount} 个工具，当前预设启用 ${res.selectedToolCount} 个）`, 'ok');
     }
   } catch (err) {
     setHeaderState('err', '未连接');
@@ -44,6 +47,7 @@ async function init() {
     $('mcpUrl').value = c.mcpUrl || 'http://127.0.0.1:8765/mcp';
     $('token').value = c.token || '';
     $('preset').value = c.preset || 'all';
+    $('hostOsOverride').value = c.hostOsOverride || 'auto';
     $('maxAutoSteps').value = Number.isFinite(Number(c.maxAutoSteps)) ? Number(c.maxAutoSteps) : 0;
     $('autoRun').checked = Boolean(c.autoRun);
     $('autoSubmit').checked = c.autoSubmit !== false;
@@ -70,6 +74,7 @@ $('saveAndTestBtn').addEventListener('click', async () => {
         mcpUrl: $('mcpUrl').value.trim(),
         token: $('token').value.trim(),
         preset: $('preset').value,
+        hostOsOverride: $('hostOsOverride').value,
         maxAutoSteps: (() => {
           const v = Number($('maxAutoSteps').value);
           return Number.isFinite(v) && v >= 0 ? Math.min(500, Math.floor(v)) : 0;
@@ -100,7 +105,8 @@ $('copyPromptBtn').addEventListener('click', async () => {
   try {
     const res = await sendBg({ type: 'GET_SYSTEM_PROMPT' });
     await navigator.clipboard.writeText(res.prompt);
-    setStatus(`已复制通用本机控制提示词（含 ${res.toolCount} 个工具说明）`, 'ok');
+    const osLabel = OS_LABELS[res.hostOs] || '通用';
+    setStatus(`已复制 ${osLabel} 本机控制提示词（含 ${res.toolCount} 个工具说明）`, 'ok');
   } catch (err) {
     setStatus(err.message, 'err');
   }

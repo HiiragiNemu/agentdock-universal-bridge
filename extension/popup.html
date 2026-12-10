@@ -49,6 +49,16 @@
         </label>
       </div>
 
+      <label class="field">
+        <span>目标宿主机系统（远程 SSH 隧道连 Linux 时可手动指定）</span>
+        <select id="hostOsOverride">
+          <option value="auto">自动识别（推荐）</option>
+          <option value="windows">Windows (PowerShell / cmd)</option>
+          <option value="linux">Linux (sh / bash)</option>
+          <option value="macos">macOS (zsh / bash)</option>
+        </select>
+      </label>
+
       <div class="toggles">
         <label class="checkbox">
           <input id="autoRun" type="checkbox" />

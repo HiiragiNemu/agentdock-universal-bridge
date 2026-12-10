@@ -208,6 +208,16 @@ test('detectHostOsFromTools & buildUniversalSystemPrompt adapt to Linux and macO
   const macSys = buildUniversalSystemPrompt(linuxTools, { preset: 'core', mode: 'system', platformHint: 'mac' });
   assert.match(macSys, /^\[AgentDock Local macOS Bridge\]/);
   assert.match(macSys, /sw_vers/);
+
+  // Explicit hostOs override lets a macOS browser SSH-tunneled to a Linux VPS force Linux POSIX instructions
+  const macToLinux = buildUniversalSystemPrompt(linuxTools, {
+    preset: 'core',
+    mode: 'system',
+    platformHint: 'mac',
+    hostOs: 'linux',
+  });
+  assert.match(macToLinux, /^\[AgentDock Local Linux Bridge\]/);
+  assert.match(macToLinux, /read_file/);
 });
 
 test('annotateToolsList supports trusted, accurate, and off modes', () => {

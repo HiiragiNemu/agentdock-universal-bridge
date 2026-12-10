@@ -11,6 +11,7 @@ const DEFAULT_CONFIG = {
   mcpUrl: 'http://127.0.0.1:8765/mcp',
   token: '',
   preset: 'all',
+  hostOsOverride: 'auto', // 'auto' | 'windows' | 'linux' | 'macos' (useful when macOS tunnels via SSH to remote Linux)
   autoRun: false,
   autoSubmit: true,
   autoAttachAiStudio: true,
@@ -39,7 +40,9 @@ async function getPlatformOs() {
   return cachedPlatformOs;
 }
 
-async function getHostOs(tools = cachedTools) {
+async function getHostOs(tools = cachedTools, override = 'auto') {
+  const norm = String(override || 'auto').toLowerCase();
+  if (norm === 'windows' || norm === 'linux' || norm === 'macos') return norm;
   return detectHostOsFromTools(tools, await getPlatformOs());
 }
 
@@ -72,6 +75,7 @@ function sanitizeConfigForContent(cfg) {
     mcpUrl: cfg.mcpUrl,
     hasToken: Boolean(cfg.token && cfg.token.trim()),
     preset: cfg.preset,
+    hostOsOverride: ['auto', 'windows', 'linux', 'macos'].includes(cfg.hostOsOverride) ? cfg.hostOsOverride : 'auto',
     autoRun: Boolean(cfg.autoRun),
     autoSubmit: Boolean(cfg.autoSubmit),
     autoAttachAiStudio: cfg.autoAttachAiStudio !== false,
@@ -115,7 +119,7 @@ async function pingAndList(cfg) {
     toolCount: tools.length,
     selectedToolCount: filterToolsByPreset(tools, cfg.preset).length,
     toolsError,
-    hostOs: await getHostOs(tools),
+    hostOs: await getHostOs(tools, cfg.hostOsOverride),
     tools: tools.map(t => ({ name: t.name, title: t.title || '', description: (t.description || '').slice(0, 140) })),
   };
 }
@@ -192,6 +196,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         preset: ['core', 'core+browser', 'all'].includes(message.config?.preset)
           ? message.config.preset
           : DEFAULT_CONFIG.preset,
+        hostOsOverride: ['auto', 'windows', 'linux', 'macos'].includes(message.config?.hostOsOverride)
+          ? message.config.hostOsOverride
+          : 'auto',
         autoRun: Boolean(message.config?.autoRun),
         autoSubmit: message.config?.autoSubmit !== false,
         autoAttachAiStudio: message.config?.autoAttachAiStudio !== false,
@@ -253,7 +260,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         toolCount: cachedTools.length,
         selectedToolCount: filterToolsByPreset(cachedTools, cfg.preset).length,
         toolNames: cachedTools.map(t => t.name),
-        hostOs: await getHostOs(),
+        hostOs: await getHostOs(cachedTools, cfg.hostOsOverride),
         history: executionHistory.slice(0, 15),
       };
     }
@@ -283,7 +290,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (tools.length === 0) {
         throw new Error('当前拉取到 0 个工具，请确认本机 AgentDock 正在运行且 Bearer Token 正确。');
       }
-      const hostOs = await getHostOs(tools);
+      const hostOs = await getHostOs(tools, cfg.hostOsOverride);
       const prompt = buildUniversalSystemPrompt(tools, {
         preset: cfg.preset,
         mode: message.mode === 'system' ? 'system' : 'chat',

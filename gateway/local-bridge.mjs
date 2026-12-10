@@ -6,7 +6,7 @@
  *   GATEWAY_ORIGIN        e.g. https://your-gateway.workers.dev
  *   BRIDGE_TOKEN          Shared secret matching Worker BRIDGE_TOKEN
  *   AGENTDOCK_LOCAL_URL   Default: http://127.0.0.1:8765
- *   AGENTDOCK_AUTH_TOKEN  Bearer token from AgentDock Windows Control Panel
+ *   AGENTDOCK_AUTH_TOKEN  Bearer token from AgentDock (Windows/macOS panel or Linux /etc/agentdock/agentdock.env)
  */
 
 const origin = (process.env.GATEWAY_ORIGIN || '').replace(/\/+$/, '');
