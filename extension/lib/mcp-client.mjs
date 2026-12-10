@@ -105,8 +105,31 @@ export class AgentDockMcpClient {
     return h;
   }
 
+  async _fetchWithLoopbackFallback(targetUrl, init) {
+    try {
+      return await this.fetch(targetUrl, init);
+    } catch (err) {
+      // On many Linux distributions `localhost` resolves to IPv6 `[::1]` first while
+      // native AgentDock binds IPv4 `127.0.0.1:8765`. Transparently fall back to 127.0.0.1.
+      try {
+        const u = new URL(targetUrl);
+        if (u.hostname === 'localhost') {
+          u.hostname = '127.0.0.1';
+          const res = await this.fetch(u.toString(), init);
+          const base = new URL(this.url);
+          if (base.hostname === 'localhost') {
+            base.hostname = '127.0.0.1';
+            this.url = base.toString();
+          }
+          return res;
+        }
+      } catch {}
+      throw err;
+    }
+  }
+
   async healthz() {
-    const res = await this.fetch(deriveHealthzUrl(this.url), { method: 'GET' });
+    const res = await this._fetchWithLoopbackFallback(deriveHealthzUrl(this.url), { method: 'GET' });
     const text = await res.text();
     let json = null;
     try { json = JSON.parse(text); } catch {}
@@ -117,7 +140,7 @@ export class AgentDockMcpClient {
   }
 
   async _postRpc(payload) {
-    const res = await this.fetch(this.url, {
+    const res = await this._fetchWithLoopbackFallback(this.url, {
       method: 'POST',
       headers: this._headers(),
       body: JSON.stringify(payload),

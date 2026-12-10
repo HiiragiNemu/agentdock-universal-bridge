@@ -828,7 +828,8 @@
     return fn();
   }
 
-  const AI_STUDIO_BRIDGE_MARKER = '[AgentDock Local Windows Bridge]';
+  // Matches all OS variants: [AgentDock Local Windows|Linux|macOS Bridge]
+  const AI_STUDIO_BRIDGE_MARKER = '[AgentDock Local ';
 
   function getAiStudioToolControls() {
     return {
@@ -1376,7 +1377,7 @@
     const res = await sendBg({ type: 'GET_SYSTEM_PROMPT', mode: 'system' });
     setInputValue(titleInp, GEMINI_SKILL_TITLE);
     if (descEl) {
-      setInputValue(descEl, '直连本机 Windows AgentDock，支持无上限长程自动化任务，免云端中转与重复允许弹窗。');
+      setInputValue(descEl, '直连本机 AgentDock（Windows / macOS / Linux），支持无上限长程自动化任务，免云端中转与重复允许弹窗。');
     }
     setInputValue(instrEl, res.prompt);
     if (!state.autoRun) {
@@ -1599,40 +1600,54 @@
 
   function tryAutoApproveGeminiMcp() {
     if (SITE !== 'gemini' || state.contextInvalidated) return false;
-    // Note: Do NOT require state.autoRun or !isModelStreaming()!
-    // Native @Agentdock MCP renders <action-card><remy-confirmation-card-v2> mid-turn even if code-block autoRun is OFF.
-    if (!state.autoApproveGeminiMcp || state.halted || state.busy || isGeminiConnectingToAgentDock()) return false;
-    if (Date.now() - state.lastNativeApproveAt < 1400) return false;
+    // Note: Do NOT require state.autoRun, !isModelStreaming(), or !isGeminiConnectingToAgentDock()!
+    // Earlier steps in the same turn can leave "正在连接 Agentdock" text inside <model-response> right above a live confirmation card.
+    if (!state.autoApproveGeminiMcp || state.halted || state.busy) return false;
+    if (Date.now() - state.lastNativeApproveAt < 1000) return false;
 
     const APPROVE_RE = /^(?:允许|始终允许|始终允许此应用|全部允许|允许一次|同意并继续|Allow|Always allow|Allow once|Allow all)$/i;
     const ALWAYS_RE = /^(?:始终允许|始终允许此应用|全部允许|Always allow|Allow all)$/i;
+    const DENY_RE = /^(?:拒绝|不允许|取消|Deny|Decline|Reject|Don't allow|Cancel)$/i;
 
-    // 1. Exact live Gemini Web MCP confirmation card: <action-card><remy-confirmation-card-v2>
-    //    Buttons: [不允许 (secondary)] [允许一次 (secondary)] [始终允许 (primary)]
-    const remyCards = document.querySelectorAll('remy-confirmation-card-v2, action-card remy-confirmation-card-v2');
-    for (const card of remyCards) {
+    const clickChosen = (btn, label, note) => {
+      state.clickedApproveBtns.add(btn);
+      state.lastNativeApproveAt = Date.now();
+      state.geminiConnectingSince = Date.now();
+      state.geminiStuckAlerted = false;
+      state.autoSteps++;
+      btn.click();
+      state.statusText = note || `已自动点击 Gemini 原生确认卡「${label}」继续执行...`;
+      renderHud();
+      return true;
+    };
+
+    // 1. Exact live Gemini Web MCP confirmation cards:
+    //    - 3-button <remy-confirmation-card-v2>: [不允许] [允许一次] [始终允许]
+    //    - 2-button action/tool confirmation card ("Let Gemini use ... from Agentdock"): [拒绝] [允许]
+    const cardCandidates = document.querySelectorAll(
+      'remy-confirmation-card-v2, action-card, tool-confirmation-card, mcp-confirmation-card, [data-test-id*="confirmation" i]'
+    );
+    for (const card of cardCandidates) {
       if (!isVisible(card)) continue;
-      const btns = [...card.querySelectorAll('button:not([disabled]):not([aria-disabled="true"])')].filter(
+      const btns = [...card.querySelectorAll('button:not([disabled]):not([aria-disabled="true"]), [role="button"]:not([aria-disabled="true"])')].filter(
         b => !state.clickedApproveBtns.has(b) && isVisible(b)
       );
       if (btns.length === 0) continue;
       const labeled = btns.map(b => ({ btn: b, label: getButtonLabelWithoutIcons(b) }));
+      const isPrimaryApproveBtn = b =>
+        b.classList.contains('primary-button') ||
+        Boolean(b.closest('.primary-button')) ||
+        /^329110\b/.test(b.getAttribute('jslog') || '');
       const chosen =
         labeled.find(x => ALWAYS_RE.test(x.label)) ||
-        labeled.find(x => x.btn.classList.contains('primary-button') && APPROVE_RE.test(x.label)) ||
+        labeled.find(x => isPrimaryApproveBtn(x.btn) && APPROVE_RE.test(x.label)) ||
         labeled.find(x => APPROVE_RE.test(x.label));
       if (chosen) {
-        state.clickedApproveBtns.add(chosen.btn);
-        state.lastNativeApproveAt = Date.now();
-        state.autoSteps++;
-        chosen.btn.click();
-        state.statusText = `已自动点击 Gemini 原生确认卡「${chosen.label}」继续执行...`;
-        renderHud();
-        return true;
+        return clickChosen(chosen.btn, chosen.label);
       }
     }
 
-    // 2. Fallback across main / chat-window / dialogs for alternative confirmation layouts
+    // 2. Fallback across main / chat-window / dialogs for any card pairing [拒绝/Deny] + [允许/Allow] or standalone approve
     const containers = document.querySelectorAll(
       'model-response, main, chat-window, mat-dialog-container, [role="dialog"], .cdk-overlay-pane'
     );
@@ -1640,24 +1655,23 @@
       if (box.closest('#agentdock-bridge-host, user-query, input-area-v2, nav, side-navigation')) continue;
       const buttons = [...box.querySelectorAll('button, [role="button"]')];
       const matches = [];
+      let hasDenySibling = false;
       for (const btn of buttons) {
-        if (state.clickedApproveBtns.has(btn)) continue;
         if (!isVisible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
         if (btn.closest('#agentdock-bridge-host, user-query, input-area-v2, nav, side-navigation, header')) continue;
         const label = getButtonLabelWithoutIcons(btn);
-        if (APPROVE_RE.test(label)) {
+        if (DENY_RE.test(label)) hasDenySibling = true;
+        if (!state.clickedApproveBtns.has(btn) && APPROVE_RE.test(label)) {
           matches.push({ btn, label });
         }
       }
       if (matches.length === 0) continue;
       const chosen = matches.find(m => ALWAYS_RE.test(m.label)) || matches[matches.length - 1];
-      state.clickedApproveBtns.add(chosen.btn);
-      state.lastNativeApproveAt = Date.now();
-      state.autoSteps++;
-      chosen.btn.click();
-      state.statusText = `已自动点击 Gemini 原生 MCP「${chosen.label}」（绕过 Google 网页端反复弹窗 Bug）...`;
-      renderHud();
-      return true;
+      return clickChosen(
+        chosen.btn,
+        chosen.label,
+        `已自动点击 Gemini 原生 MCP「${chosen.label}」${hasDenySibling ? '（自动放行确认卡）' : ''}...`
+      );
     }
     return false;
   }
@@ -1838,7 +1852,7 @@
       ? `<div class="pending-card" style="border-color:#d2992288;color:#f0c674;">
            <strong>⚠️ 尚未配置 Bearer Token（当前 0 个工具）</strong>
            <div style="font-size:11px;line-height:1.45;color:#e6edf3;">
-             请点击 Chrome 右上角 <strong>AgentDock 蓝绿圆环图标</strong> → 粘贴 AgentDock 控制面板中的 <strong>Bearer Token</strong> → 点击「保存并测试连接」。保存后此处会自动变绿！
+             请点击 Chrome 右上角 <strong>AgentDock 蓝绿圆环图标</strong> → 粘贴 <strong>Bearer Token</strong>（Windows/macOS：AgentDock 控制面板；Linux：<code>/etc/agentdock/agentdock.env</code> 里的 <code>AGENTDOCK_AUTH_TOKEN</code>）→ 点击「保存并测试连接」。保存后此处会自动变绿！
            </div>
          </div>`
       : '';

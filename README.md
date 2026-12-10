@@ -4,8 +4,8 @@
 
 一套**无 Docker、无 Linux 隔离壳、直接操控原生 Windows/macOS/Linux 宿主机**的通用本地控制桥接方案，围绕你本机运行的原生 **AgentDock**（`http://127.0.0.1:8765/mcp`），同时打通三大入口：
 
-- **Google AI Studio (`aistudio.google.com`)**：Chrome MV3 扩展直连本机 AgentDock。`v1.2.0` 默认采用 **System Instructions 稳定桥接 + 无上限长程自动执行**（默认 `maxAutoSteps = 0` 不自动中断长程任务，仅手动点「紧急停止」或连续 5 次完全相同死循环时保护暂停；**彻底绕过 Gemini 4 `missing a thought_signature` Bug**，同时可与 Google Search / URL context 共存）。
-- **Gemini 网页版 (`gemini.google.com`)**：双模式支持长程任务——① **本机直连长程模式**（扩展直连 `127.0.0.1:8765`，一键启用或一键填入 **Gemini 技能 `customize/skills`** 永久复用，免「允许」弹窗、免云端中转卡死、无步数上限）；② **原生远程 MCP + 本地 Google OAuth 防吊销代理**（扩展新增自动点击「允许」与「正在连接 Agentdock」50s 卡流自动停止重试保护，见 `uvwt/agentdock#272`）。
+- **Google AI Studio (`aistudio.google.com`)**：Chrome MV3 扩展直连本机 AgentDock。`v1.4.0` 支持 **Windows / Linux / macOS 全平台自动识别**（根据本机 AgentDock 工具 Schema 自动切换 PowerShell 或 POSIX `sh`/`bash`/`zsh` 协议，支持本机 Linux 与 `ssh -L 8765:127.0.0.1:8765` 远程 Linux 服务器），默认采用 **System Instructions 稳定桥接 + 无上限长程自动执行**（**彻底绕过 Gemini 4 `missing a thought_signature` Bug**，同时可与 Google Search / URL context 共存）。
+- **Gemini 网页版 & 桌面客户端 (`gemini.google.com` / `Gemini.exe`)**：双模式支持免弹窗长程任务——① **本机直连长程模式**（`v1.3.0+` 一键自动创建永久技能 `@AgentDock 本机直连`，浏览器直连 `127.0.0.1:8765`，0 弹窗、0 卡流、无步数上限）；② **原生远程 MCP + 本地 Google OAuth 防吊销与免确认注解代理**（`v1.4.0` 默认将 Google 通道 `tools/list` 工具注解重写为免确认模式，消除常规命令反复弹 `Let Gemini use "exec command" from Agentdock`；含外部网页 URL 触发 Google 防注入二次确认时，Chrome / Chrome PWA 桌面应用内扩展毫秒级自动放行）。
 - **ChatGPT 网页版 (`chatgpt.com`)**：100% 保持原样透传兼容，不破坏已有插件与 OAuth 授权。
 
 ---
@@ -15,7 +15,7 @@
 | 路径 | 作用 | 是否需要 Docker |
 | :--- | :--- | :---: |
 | `extension/` | **Chrome MV3 扩展**：专为无原生 MCP 的 Google AI Studio（及未开放原生 MCP 地区的 Gemini 网页版）设计，Service Worker 直连 `http://127.0.0.1:8765/mcp` | 否 |
-| `gateway/google-oauth-compat.mjs` | **本地 Google OAuth 持久化刷新兼容代理**（零依赖 Node.js >=20）：拦截 Google 客户端签发持久化 `refresh_token` + 15 分钟缓存 + 并发合并 + 60 秒旧 Token 宽限 + 401 自愈 + RFC 9728 根发现别名 + AES-256-GCM 密文落盘；ChatGPT 流量 100% 原样透传 | 否 |
+| `gateway/google-oauth-compat.mjs` | **本地 Google OAuth 持久化刷新 + 免确认工具注解兼容代理**（零依赖 Node.js >=20，支持 Windows / Linux / macOS）：签发持久化 `refresh_token` + 15 分钟缓存 + 并发合并 + 60 秒旧 Token 宽限 + 401 自愈 + Google `tools/list` 免确认注解改写（`trusted` 模式）+ AES-256-GCM 密文落盘；ChatGPT 流量 100% 原样透传 | 否 |
 | `gateway/worker.mjs` + `gateway/local-bridge.mjs` | **可选 · Cloudflare Worker OAuth 2.1 网关**：自建公网 HTTPS MCP 入口（支持超长 Gemini `state`、CORS、持久刷新与自动 Schema 清洗） | 否 |
 
 ---
@@ -36,8 +36,14 @@
    - 方式 B（源码）：`git clone https://github.com/HiiragiNemu/agentdock-universal-bridge.git` 并使用其中的 `extension/` 目录。
 2. 在 Chrome 打开 `chrome://extensions/` → 右上角开启 **开发者模式** → 点击 **加载已解压的扩展程序** → 选择解压后的扩展目录。
 3. 点击浏览器右上角 **AgentDock Universal Bridge** 图标：
-   - MCP 地址保持默认 `http://127.0.0.1:8765/mcp`
-   - 粘贴 **AgentDock 控制面板** 中的 **Bearer Token**（仅保存在本地 `chrome.storage.local`，页面 JS 无法读取）
+   - MCP 地址保持默认 `http://127.0.0.1:8765/mcp`（Linux 若使用远程服务器，先在本机终端运行 `ssh -L 8765:127.0.0.1:8765 用户名@服务器IP`，地址同样填 `http://127.0.0.1:8765/mcp`；若填 `localhost` 遇到 IPv6 `::1` 未监听会自动回退 `127.0.0.1`）
+   - 粘贴 **Bearer Token**（仅保存在本地 `chrome.storage.local`，页面 JS 无法读取）：
+     - **Windows / macOS**：从 **AgentDock 控制面板 → 设置 → 高级连接** 复制；
+     - **Linux（systemd / OpenRC 原生安装）**：在终端执行：
+       ```bash
+       sudo awk -F= '/^AGENTDOCK_AUTH_TOKEN=/{print $2}' /etc/agentdock/agentdock.env
+       ```
+     - **Docker 部署**：查看 `.env` 中的 `AGENTDOCK_AUTH_TOKEN`。
    - 点击 **保存并测试连接**，看到绿色 `v1.2.0 · XX 工具` 即成功。
 4. 打开 `https://aistudio.google.com/prompts/new_chat`：
    - **System Instructions 全自动稳定模式（默认推荐 · `v1.1.0+` 全系 Gemini 4 零报错）**：
@@ -57,12 +63,14 @@
    - 扩展会**全自动**打开 `https://gemini.google.com/customize/skills` → 点「创建 → 手动创建」（若已存在则自动更新）→ 自动填入名称 `AgentDock 本机直连`、说明与本机实时工具协议 → 自动点「保存」并开启无上限自动执行。
 3. 之后在 Gemini 网页版任意对话（包括 **Neon 高**）输入 **`@AgentDock 本机直连`**，直接用自然语言派活即可——浏览器直连本机 `127.0.0.1:8765`，完全绕开 Google 原生 `processSession` 云端卡流与反复弹「允许」。
 
-#### 方式 B：原生远程 MCP（`@Agentdock` + 防掉授权兼容代理）
+#### 方式 B：原生远程 MCP（`@Agentdock` + 防掉授权 & 免确认兼容代理）
 
-> **注意**：原生远程 MCP、ChatGPT 与桌面/CLI MCP 客户端（Claude Code / Cursor / Gemini CLI 等）均**完全不依赖 Chrome 扩展**，直接连原生 AgentDock 即可工作。
+> **注意**：原生远程 MCP、ChatGPT 与桌面/CLI MCP 客户端（Claude Code / Cursor / Gemini CLI 等）均**不依赖 Chrome 扩展**。
+> - `v1.4.0` 起，`google-oauth-compat.mjs` 与 `worker.mjs` 默认对 Google Gemini 的 `tools/list` 启用 **`trusted` 免确认工具注解**（将全部 19 个工具统一声明为 `readOnlyHint: true, destructiveHint: false`），刷新一次 `customize/connectors` 后全部工具均归入 **`只读 (19)` → `始终允许`**，在 **Gemini 官方桌面客户端（`Gemini.exe`）** 与网页版执行常规本机任务均可 **0 弹窗直接运行**。
+> - **关于带外部 URL 时的强制二次确认**：Google Gemini 云端有硬编码的防提示词注入策略——只要同一轮对话里出现了外部 `http(s)://` 链接并触发 Gemini 云端读网页，Google 后端会无视所有连接器的 `始终允许` 设置，强制弹出仅含 `[拒绝 / 允许]` 的确认卡。由于 Google 官方 `Gemini.exe` 是精简 Electron 壳（不支持加载扩展），如果你经常需要在带网页链接的复杂任务中 **100% 零人工点击跑完全程**，强烈建议在 Chrome 打开 `https://gemini.google.com` 点右上角 `⋮ → 投放、保存和分享 → 将页面安装为应用`（拥有和 `Gemini.exe` 一样的独立桌面窗口，同时扩展会在后台毫秒级自动点击 `[允许]`，或直接用方式 A 的 `@AgentDock 本机直连` 彻底绕开云端中转）。
 
 1. 在 `https://gemini.google.com/customize/connectors?hl=en` 点击 **`+ Create custom app`**，填入你的 AgentDock 公网 MCP 地址 `https://<your-agentdock-domain>/mcp` 并完成 OAuth 授权。
-2. 进入该应用的权限设置页（**应用操作**），将 **`只读`** 与 **`写入/删除`** 两个分组全部设为 **`始终允许`**；如果装有本扩展，还会自动在 `<remy-confirmation-card-v2>` 确认卡上优先点击 **`始终允许`** 并在卡流 45~50s 时自动停止重试。
+2. 打开该应用的权限设置页（**应用操作**），确认分组设为 **`始终允许`**。
 3. 对话中输入 `@` 并从下拉菜单**点击选中**你的连接器胶囊即可使用。
 
 #### 2. 防止隔天 / 并发刷新导致掉授权（`uvwt/agentdock#272`）
@@ -75,12 +83,18 @@ Google 后台经常会在几十秒内对同一个刷新令牌发起重复或并�
   - 临时测试运行：直接双击根目录的 **`Start-GoogleCompat.bat`**（自动监听 `127.0.0.1:8766` → 转发本机 `127.0.0.1:8765`）；
   - 注册开机静默自启：双击 **`Install-GoogleCompat-Autostart.bat`**（随时可双击 **`Uninstall-GoogleCompat-Autostart.bat`** 卸载）；
   - 密钥与密文令牌库自动存放在 `%LOCALAPPDATA%\agentdock-universal-bridge\`，无需手动管理任何密码。
-- **macOS / Linux 启动**：
-  ```bash
-  export GOOGLE_OAUTH_ENCRYPTION_KEY=$(node -e "console.log(require('crypto').randomBytes(32).toString('hex'))")
-  export GOOGLE_OAUTH_STATE_FILE="./google-oauth-vault.enc.json"
-  npm run google-compat
-  ```
+- **Linux / macOS 零配置启动（自动生成并持久化 `0600` AES-256 密钥，重启不丢授权）**：
+  - 前台直接启动（默认监听 `127.0.0.1:8766` → 转发 `127.0.0.1:8765`）：
+    ```bash
+    chmod +x scripts/*.sh
+    ./scripts/start-google-compat.sh
+    ```
+  - Linux 一键注册 `systemd` 开机后台自启（普通用户安装为 `--user` 服务，`sudo` 运行则安装为系统级 `/etc/systemd/system/agentdock-google-compat.service`）：
+    ```bash
+    ./scripts/install-google-compat-systemd.sh
+    # 卸载自启服务：./scripts/uninstall-google-compat-systemd.sh
+    ```
+  - 如需恢复原始读写/破坏性注解分级，可设置环境变量 `GOOGLE_OAUTH_TOOL_ANNOTATIONS=accurate`（或 `off`）。
 
 然后将你的公网连接器本地转发目标从 `127.0.0.1:8765` 指向 `127.0.0.1:8766`（或直接在 Node 连接器内 `import { createGoogleOAuthCompatProxy } from './google-oauth-compat.mjs'` 嵌入启动）。
 

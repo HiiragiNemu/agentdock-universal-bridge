@@ -2,6 +2,7 @@ import { AgentDockMcpClient, formatMcpCallResult } from './lib/mcp-client.mjs';
 import {
   buildUniversalSystemPrompt,
   coerceArgumentsForMcp,
+  detectHostOsFromTools,
   filterToolsByPreset,
   mcpToolsToAiStudioDeclarations,
 } from './lib/gemini-schema.mjs';
@@ -19,10 +20,28 @@ const DEFAULT_CONFIG = {
 };
 
 let client = null;
+const TOKEN_SOURCE_HINT = 'Windows/macOS：AgentDock 控制面板 → 高级连接；Linux：sudo awk -F= \'/^AGENTDOCK_AUTH_TOKEN=/{print $2}\' /etc/agentdock/agentdock.env';
 let clientKey = '';
 let cachedHealth = null;
 let cachedTools = [];
 let executionHistory = [];
+let cachedPlatformOs = '';
+
+// Browser platform (win | mac | linux | cros) used as a hint to pick Linux vs macOS shell rules.
+async function getPlatformOs() {
+  if (cachedPlatformOs) return cachedPlatformOs;
+  try {
+    const info = await chrome.runtime.getPlatformInfo();
+    cachedPlatformOs = String(info?.os || '');
+  } catch {
+    cachedPlatformOs = '';
+  }
+  return cachedPlatformOs;
+}
+
+async function getHostOs(tools = cachedTools) {
+  return detectHostOsFromTools(tools, await getPlatformOs());
+}
 
 async function loadConfig() {
   const stored = await chrome.storage.local.get([...Object.keys(DEFAULT_CONFIG), 'autoStepsCapV2', 'autoStepsCapV3']);
@@ -88,7 +107,7 @@ async function pingAndList(cfg) {
       toolsError = err.message || String(err);
     }
   } else {
-    toolsError = '未填写 Bearer Token（请在扩展弹窗中粘贴 AgentDock 控制面板的 Bearer Token）';
+    toolsError = `未填写 Bearer Token（请在扩展弹窗中粘贴：${TOKEN_SOURCE_HINT}）`;
   }
   return {
     ok: true,
@@ -96,6 +115,7 @@ async function pingAndList(cfg) {
     toolCount: tools.length,
     selectedToolCount: filterToolsByPreset(tools, cfg.preset).length,
     toolsError,
+    hostOs: await getHostOs(tools),
     tools: tools.map(t => ({ name: t.name, title: t.title || '', description: (t.description || '').slice(0, 140) })),
   };
 }
@@ -185,7 +205,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       // Validate loopback-only target for safety
       const parsedUrl = new URL(next.mcpUrl);
       if (!['127.0.0.1', 'localhost', '[::1]'].includes(parsedUrl.hostname)) {
-        throw new Error('为了安全，浏览器扩展仅允许直连本机回环地址（127.0.0.1 / localhost）的 AgentDock。');
+        throw new Error('为了安全，浏览器扩展仅允许直连本机回环地址（127.0.0.1 / localhost）的 AgentDock。若 AgentDock 运行在远程 Linux 服务器上，请先执行 ssh -L 8765:127.0.0.1:8765 用户名@服务器 建立隧道，再填 http://127.0.0.1:8765/mcp。');
       }
       await chrome.storage.local.set(next);
       client = null;
@@ -233,6 +253,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         toolCount: cachedTools.length,
         selectedToolCount: filterToolsByPreset(cachedTools, cfg.preset).length,
         toolNames: cachedTools.map(t => t.name),
+        hostOs: await getHostOs(),
         history: executionHistory.slice(0, 15),
       };
     }
@@ -256,19 +277,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
     if (type === 'GET_SYSTEM_PROMPT') {
       if (!cfg.token || !cfg.token.trim()) {
-        throw new Error('尚未配置 Bearer Token！请先点击浏览器右上角 AgentDock 扩展图标，粘贴 AgentDock 控制面板里的 Bearer Token 并点「保存并测试连接」。');
+        throw new Error(`尚未配置 Bearer Token！请先点击浏览器右上角 AgentDock 扩展图标，粘贴 Bearer Token（${TOKEN_SOURCE_HINT}）并点「保存并测试连接」。`);
       }
       const tools = await ensureTools(cfg);
       if (tools.length === 0) {
         throw new Error('当前拉取到 0 个工具，请确认本机 AgentDock 正在运行且 Bearer Token 正确。');
       }
+      const hostOs = await getHostOs(tools);
       const prompt = buildUniversalSystemPrompt(tools, {
         preset: cfg.preset,
         mode: message.mode === 'system' ? 'system' : 'chat',
+        hostOs,
       });
       return {
         ok: true,
         toolCount: filterToolsByPreset(tools, cfg.preset).length,
+        hostOs,
         prompt,
       };
     }

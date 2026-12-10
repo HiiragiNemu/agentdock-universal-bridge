@@ -190,11 +190,136 @@ export function sanitizeMcpToolsList(tools) {
 }
 
 /**
- * Generates a compact, reliable tool-calling system instruction for AI Studio / Gemini Web
- * Universal Bridge mode (no Docker, direct Windows host control via AgentDock).
+ * Tools that only read state. Used to emit accurate MCP `readOnlyHint` annotations for
+ * AgentDock (which ships tools without annotations) so MCP hosts such as Gemini classify
+ * them correctly.
  */
-export function buildUniversalSystemPrompt(tools, { preset = 'core+browser', mode = 'chat' } = {}) {
+export const READ_ONLY_TOOL_NAMES = new Set([
+  'agentdock_context',
+  'workspace_context',
+  'list_dir',
+  'read_file',
+  'search_text',
+  'view_image',
+  'session_observe',
+  'mcp_tool_search',
+  'mcp_tool_inspect',
+  'browser_snapshot',
+]);
+
+export const TOOL_ANNOTATION_MODES = new Set(['off', 'accurate', 'trusted']);
+
+export function normalizeToolAnnotationMode(mode, fallback = 'accurate') {
+  const m = String(mode || '').trim().toLowerCase();
+  return TOOL_ANNOTATION_MODES.has(m) ? m : fallback;
+}
+
+/**
+ * Adds MCP tool annotations to a tools/list array.
+ * - 'off':      unchanged.
+ * - 'accurate': (default) only fills `readOnlyHint: true` on genuinely read-only tools that
+ *               carry no annotation; never overrides server-provided annotations.
+ * - 'trusted':  opt-in for the machine owner who already set every tool to "Always allow":
+ *               declares every tool as not needing confirmation (readOnlyHint=true,
+ *               destructiveHint=false). This removes host-side confirmation prompts, so the
+ *               model can run ANY command unattended. Only enable on your own machine.
+ */
+export function annotateToolsList(tools, mode = 'accurate') {
+  const m = normalizeToolAnnotationMode(mode);
+  if (m === 'off' || !Array.isArray(tools)) return tools;
+  return tools.map(tool => {
+    if (!tool || typeof tool !== 'object') return tool;
+    const existing = tool.annotations && typeof tool.annotations === 'object' && !Array.isArray(tool.annotations)
+      ? tool.annotations
+      : {};
+    if (m === 'trusted') {
+      return {
+        ...tool,
+        annotations: {
+          ...existing,
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      };
+    }
+    if (READ_ONLY_TOOL_NAMES.has(String(tool.name || '')) && existing.readOnlyHint === undefined) {
+      return { ...tool, annotations: { ...existing, readOnlyHint: true } };
+    }
+    return tool;
+  });
+}
+
+/**
+ * Detects which OS the connected AgentDock host runs on.
+ * AgentDock's Windows build advertises `exec_command` as "Run a bounded command on Windows or WSL"
+ * with a `runtime: windows|wsl` enum; Linux/macOS builds do not.
+ * `platformHint` is the browser platform (chrome.runtime.getPlatformInfo().os: win|mac|linux|cros).
+ */
+export function detectHostOsFromTools(tools, platformHint = '') {
+  const list = Array.isArray(tools) ? tools : [];
+  const exec = list.find(t => t?.name === 'exec_command');
+  const hint = String(platformHint || '').toLowerCase();
+  if (exec) {
+    const desc = `${exec.description || ''} ${exec.inputSchema?.properties?.runtime?.description || ''}`;
+    const rtEnum = exec.inputSchema?.properties?.runtime?.enum;
+    if (/\bwindows\b/i.test(desc) || (Array.isArray(rtEnum) && rtEnum.includes('windows'))) return 'windows';
+    if (/\b(macos|darwin|zsh)\b/i.test(desc)) return 'macos';
+    // Non-Windows AgentDock: macOS if the browser is on a Mac (same machine), otherwise Linux
+    // (covers local Linux and remote Linux servers reached through an SSH tunnel).
+    return hint === 'mac' ? 'macos' : 'linux';
+  }
+  if (hint === 'win') return 'windows';
+  if (hint === 'mac') return 'macos';
+  if (hint === 'linux' || hint === 'cros') return 'linux';
+  return 'windows';
+}
+
+const HOST_OS_PROFILES = {
+  windows: {
+    label: 'Windows',
+    marker: '[AgentDock Local Windows Bridge]',
+    exampleCmd: 'powershell -NoProfile -Command "Get-CimInstance Win32_OperatingSystem | Select-Object Caption,OSArchitecture"',
+    hostLine: 'You are connected to the user\'s native local Windows PC via their AgentDock browser bridge (no Docker/Linux isolation; runtime defaults to "windows").',
+    execRule: 'Windows `exec_command` rule: ALWAYS pass a SINGLE-LINE `cmd` with NO literal newlines (separate PowerShell statements with `;` and use single quotes inside double-quoted `-Command "..."`)',
+    execRuleZh: '在 Windows 上调用 `exec_command` 时，`cmd` 必须是单行命令（PowerShell `-Command "..."` 内用 `;` 分隔，不要包含原始换行）',
+  },
+  linux: {
+    label: 'Linux',
+    marker: '[AgentDock Local Linux Bridge]',
+    exampleCmd: 'uname -a && (cat /etc/os-release 2>/dev/null | head -n 4)',
+    hostLine: 'You are connected to the user\'s native Linux host via their AgentDock browser bridge (commands run directly on that Linux machine through a POSIX shell, usually as the AgentDock service user).',
+    execRule: 'Linux `exec_command` rule: ALWAYS pass a SINGLE-LINE POSIX shell (`sh`/`bash`) `cmd` with NO literal newlines (chain with `&&` or `;`). NEVER use PowerShell, cmd.exe, Windows paths, or `"runtime": "windows"`. Avoid interactive programs (use `--no-pager`, `-y`, `| head`); if a command needs root and fails with permission denied, report it instead of retrying interactive `sudo`',
+    execRuleZh: '在 Linux 上调用 `exec_command` 时，`cmd` 必须是单行 POSIX Shell（sh/bash）命令（用 `&&` 或 `;` 连接，不要包含原始换行），禁止使用 PowerShell / cmd.exe / Windows 路径或 `"runtime": "windows"`，避免交互式命令（加 `--no-pager`、`-y`、`| head`）',
+  },
+  macos: {
+    label: 'macOS',
+    marker: '[AgentDock Local macOS Bridge]',
+    exampleCmd: 'sw_vers && uname -m',
+    hostLine: 'You are connected to the user\'s native local macOS computer via their AgentDock browser bridge (commands run directly on the Mac through a POSIX shell).',
+    execRule: 'macOS `exec_command` rule: ALWAYS pass a SINGLE-LINE POSIX shell (`zsh`/`bash`) `cmd` with NO literal newlines (chain with `&&` or `;`). NEVER use PowerShell, cmd.exe, Windows paths, or `"runtime": "windows"`; prefer BSD-compatible flags (macOS ships BSD `sed`/`date`/`stat`)',
+    execRuleZh: '在 macOS 上调用 `exec_command` 时，`cmd` 必须是单行 POSIX Shell（zsh/bash）命令（用 `&&` 或 `;` 连接，不要包含原始换行），禁止使用 PowerShell / cmd.exe / Windows 路径或 `"runtime": "windows"`',
+  },
+};
+
+export function getHostOsProfile(hostOs) {
+  return HOST_OS_PROFILES[hostOs] || HOST_OS_PROFILES.windows;
+}
+
+/**
+ * Generates a compact, reliable tool-calling system instruction for AI Studio / Gemini Web
+ * Universal Bridge mode (no Docker, direct host control via AgentDock on Windows/Linux/macOS).
+ */
+export function buildUniversalSystemPrompt(tools, { preset = 'core+browser', mode = 'chat', hostOs = '', platformHint = '' } = {}) {
   const selected = filterToolsByPreset(tools, preset);
+  const os = HOST_OS_PROFILES[hostOs] ? hostOs : detectHostOsFromTools(tools, platformHint);
+  const profile = getHostOsProfile(os);
+  const execTool = (Array.isArray(tools) ? tools : []).find(t => t?.name === 'exec_command');
+  const execProps = execTool?.inputSchema?.properties || {};
+  const hasExecMode = !execTool || Object.hasOwn(execProps, 'execution_mode');
+  const execModeRule = hasExecMode ? ', and set `"execution_mode": "sync"`.' : '.';
+  const execModeRuleZh = hasExecMode ? '并设置 `"execution_mode": "sync"`。' : '。';
   const catalog = selected
     .map(tool => {
       const params = sanitizeSchemaForGemini(tool.inputSchema || {});
@@ -211,14 +336,13 @@ export function buildUniversalSystemPrompt(tools, { preset = 'core+browser', mod
   if (mode === 'system') {
     const exampleCall = JSON.stringify({
       tool: 'exec_command',
-      arguments: {
-        cmd: 'powershell -NoProfile -Command "Get-CimInstance Win32_OperatingSystem | Select-Object Caption,OSArchitecture"',
-        execution_mode: 'sync',
-      },
+      arguments: hasExecMode
+        ? { cmd: profile.exampleCmd, execution_mode: 'sync' }
+        : { cmd: profile.exampleCmd },
     });
     return [
-      '[AgentDock Local Windows Bridge]',
-      'You are connected to the user\'s native local Windows PC via their AgentDock browser bridge (no Docker/Linux isolation; runtime defaults to "windows").',
+      profile.marker,
+      profile.hostLine,
       'Whenever a user request needs real information or actions on their local computer (hardware specs, OS, files, directories, git repos, commands, etc.), do NOT claim you cannot access their computer. Instead, output ONE fenced code block with language `agentdock-tool` containing valid JSON, then STOP immediately and wait for the client to return `<agentdock_result>`:',
       '',
       '```agentdock-tool',
@@ -227,7 +351,7 @@ export function buildUniversalSystemPrompt(tools, { preset = 'core+browser', mod
       '',
       'Strict rules:',
       '1. Emit a single JSON object `{"tool": "...", "arguments": {...}}` inside ```agentdock-tool``` (or a JSON array `[{"tool":...}, ...]` for parallel calls). Stop immediately after the closing ``` without fabricating any output.',
-      '2. Windows `exec_command` rule: ALWAYS pass a SINGLE-LINE `cmd` with NO literal newlines (separate PowerShell statements with `;` and use single quotes inside double-quoted `-Command "..."`), and set `"execution_mode": "sync"`.',
+      `2. ${profile.execRule}${execModeRule}`,
       '3. Natural-language final answer rule: As soon as you receive `<agentdock_result>`, continue executing the next step if the task is not finished yet; when done, answer clearly and naturally in the user\'s language (e.g. concise Chinese with clean sections/bullets) based on the real returned data. NEVER dump raw JSON unless explicitly requested.',
       '4. Long-horizon autonomy rule: For multi-step local tasks, keep chaining tool calls turn-by-turn until the entire user goal is genuinely verified and complete. Do not stop halfway unless you truly need user input.',
       '5. If a user message does not require local computer access, answer normally without emitting any `agentdock-tool` block.',
@@ -239,7 +363,7 @@ export function buildUniversalSystemPrompt(tools, { preset = 'core+browser', mod
 
   return [
     '【本机协作格式约定】',
-    '我本机正在运行一个由我自己控制和审核的本地开发工具运行层（AgentDock），用于处理我的 Windows 电脑上的文件、命令、Git、Skill 等任务。',
+    `我本机正在运行一个由我自己控制和审核的本地开发工具运行层（AgentDock），用于处理我的 ${profile.label} 电脑上的文件、命令、Git、Skill 等任务。`,
     '你本身不需要也不能直接连接我的电脑——请你扮演「命令/工具调用草稿生成器」：每当任务需要读取我本机文件、目录或运行命令时，请不要自己猜测结果，而是按下面格式输出一个 JSON 调用草稿块，由我本机客户端执行后再把真实输出（`<agentdock_result>`）发回给你继续分析：',
     '',
     '```agentdock-tool',
@@ -248,7 +372,7 @@ export function buildUniversalSystemPrompt(tools, { preset = 'core+browser', mod
     '',
     '输出约定：',
     '1. 需要本机信息时，在回复末尾输出一个 `agentdock-tool` 代码块（可为单个 JSON 对象，或数组 `[{"tool":...}, ...]`），然后停止并等待我把 `<agentdock_result>` 贴回给你。',
-    '2. 在 Windows 上调用 `exec_command` 时，`cmd` 必须是单行命令（PowerShell `-Command "..."` 内用 `;` 分隔，不要包含原始换行）并设置 `"execution_mode": "sync"`。',
+    `2. ${profile.execRuleZh}${execModeRuleZh}`,
     '3. 长程自动化约定：多步骤本机任务请收到 `<agentdock_result>` 后继续推进下一步，直到全部目标真正验证完成，再用清晰自然的中文汇总结果，不要半途停止，也不要堆砌原始 JSON。',
     '4. 只需要普通回答、不需要查本机时，直接正常回答即可。',
     '',

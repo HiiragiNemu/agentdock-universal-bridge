@@ -4,6 +4,8 @@ import {
   sanitizeSchemaForGemini,
   mcpToolsToAiStudioDeclarations,
   sanitizeMcpToolsList,
+  annotateToolsList,
+  detectHostOsFromTools,
   buildUniversalSystemPrompt,
   coerceArgumentsForMcp,
   extractToolCallsFromText,
@@ -174,4 +176,59 @@ test('coerceArgumentsForMcp parses stringified JSON objects for object-typed and
   assert.deepEqual(out.env, { FOO: 'bar' });
   assert.deepEqual(out.meta, { k: 1 });
   assert.deepEqual(out.opts, { fast: true });
+});
+
+test('detectHostOsFromTools & buildUniversalSystemPrompt adapt to Linux and macOS AgentDock schemas without PowerShell', () => {
+  // Real Linux AgentDock v1.2.0 exec_command schema (no Windows description, no runtime: windows enum)
+  const linuxTools = [
+    {
+      name: 'exec_command',
+      description: 'Run a bounded command. Bind an exact Skill with skill_ref to use its resolved root.',
+      inputSchema: {
+        type: 'object',
+        properties: { cmd: { type: 'string' }, execution_mode: { type: 'string' } },
+        required: ['cmd'],
+      },
+    },
+  ];
+  assert.equal(detectHostOsFromTools(linuxTools, 'linux'), 'linux');
+  // Even when a Windows user connects to a remote Linux AgentDock via SSH tunnel (-L 8765:127.0.0.1:8765), detect Linux!
+  assert.equal(detectHostOsFromTools(linuxTools, 'win'), 'linux');
+  // Local macOS browser connected to non-Windows AgentDock -> macOS
+  assert.equal(detectHostOsFromTools(linuxTools, 'mac'), 'macos');
+
+  const linuxSys = buildUniversalSystemPrompt(linuxTools, { preset: 'core', mode: 'system', platformHint: 'linux' });
+  assert.match(linuxSys, /^\[AgentDock Local Linux Bridge\]/);
+  assert.match(linuxSys, /POSIX shell/i);
+  assert.ok(!/powershell -NoProfile/i.test(linuxSys), 'Linux system prompt must not suggest PowerShell');
+  const blocks = extractToolCallsFromText(linuxSys);
+  assert.equal(blocks.length, 1);
+  assert.match(blocks[0].calls[0].arguments.cmd, /uname -a/);
+
+  const macSys = buildUniversalSystemPrompt(linuxTools, { preset: 'core', mode: 'system', platformHint: 'mac' });
+  assert.match(macSys, /^\[AgentDock Local macOS Bridge\]/);
+  assert.match(macSys, /sw_vers/);
+});
+
+test('annotateToolsList supports trusted, accurate, and off modes', () => {
+  const rawTools = [
+    { name: 'read_file', annotations: { readOnlyHint: true, destructiveHint: false } },
+    { name: 'exec_command', annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true } },
+    { name: 'list_dir' },
+  ];
+
+  const off = annotateToolsList(rawTools, 'off');
+  assert.equal(off[1].annotations.destructiveHint, true);
+
+  const accurate = annotateToolsList(rawTools, 'accurate');
+  assert.equal(accurate[1].annotations.destructiveHint, true);
+  assert.equal(accurate[2].annotations.readOnlyHint, true);
+
+  const trusted = annotateToolsList(rawTools, 'trusted');
+  for (const t of trusted) {
+    assert.equal(t.annotations.readOnlyHint, true);
+    assert.equal(t.annotations.destructiveHint, false);
+    assert.equal(t.annotations.idempotentHint, true);
+    assert.equal(t.annotations.openWorldHint, false);
+  }
 });

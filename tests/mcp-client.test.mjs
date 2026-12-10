@@ -113,3 +113,19 @@ test('AgentDockMcpClient does not bind `this` to client when calling fetch (Chro
   const h = await client.healthz();
   assert.equal(h.ok, true);
 });
+
+test('AgentDockMcpClient falls back from localhost to 127.0.0.1 when IPv6 localhost fails on Linux', async () => {
+  const seenUrls = [];
+  const linuxFetch = async url => {
+    seenUrls.push(url);
+    if (url.includes('://localhost:')) {
+      throw new TypeError('fetch failed: connect ECONNREFUSED ::1:8765');
+    }
+    return new Response(JSON.stringify({ ok: true, version: '1.2.0' }), { status: 200 });
+  };
+  const client = new AgentDockMcpClient({ url: 'http://localhost:8765/mcp', fetchImpl: linuxFetch });
+  const h = await client.healthz();
+  assert.equal(h.ok, true);
+  assert.deepEqual(seenUrls, ['http://localhost:8765/healthz', 'http://127.0.0.1:8765/healthz']);
+  assert.equal(client.url, 'http://127.0.0.1:8765/mcp');
+});

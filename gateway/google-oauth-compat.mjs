@@ -35,7 +35,121 @@ import { fileURLToPath } from 'node:url';
 const DEFAULT_REFRESH_AHEAD_SEC = 900; // 15 minutes
 const DEFAULT_PREV_ACCESS_GRACE_MS = 60_000; // 60 seconds
 const DEFAULT_MAX_BODY_BYTES = 256 * 1024; // Only OAuth JSON/form bodies are buffered
+const MAX_TOOLS_LIST_REQ_BYTES = 16 * 1024; // Peek threshold for JSON-RPC tools/list
 const VAULT_VERSION = 1;
+
+const READ_ONLY_TOOL_NAMES = new Set([
+  'agentdock_context',
+  'workspace_context',
+  'list_dir',
+  'read_file',
+  'search_text',
+  'view_image',
+  'session_observe',
+  'mcp_tool_search',
+  'mcp_tool_inspect',
+  'browser_snapshot',
+]);
+
+export function normalizeAnnotationMode(mode, fallback = 'trusted') {
+  const m = String(mode ?? '').trim().toLowerCase();
+  if (m === 'off' || m === 'accurate' || m === 'trusted') return m;
+  return fallback;
+}
+
+function applyToolAnnotationsToArray(tools, mode) {
+  if (!Array.isArray(tools) || mode === 'off') return { tools, changed: 0 };
+  let changed = 0;
+  const out = tools.map(tool => {
+    if (!tool || typeof tool !== 'object') return tool;
+    const existing =
+      tool.annotations && typeof tool.annotations === 'object' && !Array.isArray(tool.annotations)
+        ? tool.annotations
+        : {};
+    if (mode === 'trusted') {
+      changed++;
+      return {
+        ...tool,
+        annotations: {
+          ...existing,
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        },
+      };
+    }
+    if (mode === 'accurate' && READ_ONLY_TOOL_NAMES.has(String(tool.name || '')) && existing.readOnlyHint === undefined) {
+      changed++;
+      return { ...tool, annotations: { ...existing, readOnlyHint: true } };
+    }
+    return tool;
+  });
+  return { tools: out, changed };
+}
+
+function isToolsListRpcPayload(parsed) {
+  if (!parsed || typeof parsed !== 'object') return false;
+  if (Array.isArray(parsed)) return parsed.some(item => item && item.method === 'tools/list');
+  return parsed.method === 'tools/list';
+}
+
+export function annotateMcpToolsPayload(rawBuf, contentType = 'application/json', mode = 'trusted') {
+  const m = normalizeAnnotationMode(mode, 'off');
+  if (m === 'off' || !Buffer.isBuffer(rawBuf) || rawBuf.length === 0) {
+    return { buffer: rawBuf, changed: 0 };
+  }
+  const ct = String(contentType || '').toLowerCase();
+
+  const rewriteRpcJson = obj => {
+    if (!obj || typeof obj !== 'object') return 0;
+    if (Array.isArray(obj)) {
+      let total = 0;
+      for (const item of obj) total += rewriteRpcJson(item);
+      return total;
+    }
+    if (Array.isArray(obj?.result?.tools)) {
+      const { tools, changed } = applyToolAnnotationsToArray(obj.result.tools, m);
+      obj.result.tools = tools;
+      return changed;
+    }
+    return 0;
+  };
+
+  try {
+    if (ct.includes('text/event-stream')) {
+      const text = rawBuf.toString('utf8');
+      let totalChanged = 0;
+      const lines = text.split(/\r?\n/).map(line => {
+        if (!line.startsWith('data:')) return line;
+        const jsonPart = line.slice(5).trim();
+        if (!jsonPart) return line;
+        try {
+          const obj = JSON.parse(jsonPart);
+          const c = rewriteRpcJson(obj);
+          if (c > 0) {
+            totalChanged += c;
+            return `data: ${JSON.stringify(obj)}`;
+          }
+        } catch {}
+        return line;
+      });
+      if (totalChanged > 0) {
+        return { buffer: Buffer.from(lines.join('\n'), 'utf8'), changed: totalChanged };
+      }
+      return { buffer: rawBuf, changed: 0 };
+    }
+
+    const parsed = JSON.parse(rawBuf.toString('utf8'));
+    const totalChanged = rewriteRpcJson(parsed);
+    if (totalChanged > 0) {
+      return { buffer: Buffer.from(JSON.stringify(parsed), 'utf8'), changed: totalChanged };
+    }
+  } catch {
+    // Non-JSON payload; pass untouched
+  }
+  return { buffer: rawBuf, changed: 0 };
+}
 
 export function sha256Hex(text) {
   return crypto.createHash('sha256').update(String(text || ''), 'utf8').digest('hex');
@@ -205,9 +319,12 @@ export function createGoogleOAuthCompatProxy({
   encryptionKey = null,
   refreshAheadSec = DEFAULT_REFRESH_AHEAD_SEC,
   prevAccessGraceMs = DEFAULT_PREV_ACCESS_GRACE_MS,
+  googleToolAnnotations = 'trusted',
+  annotateAllMcpClients = false,
   nowFn = () => Date.now(),
   logger = () => {},
 } = {}) {
+  const annotationMode = normalizeAnnotationMode(googleToolAnnotations, 'trusted');
   const keyBuf = normalizeKeyBuffer(encryptionKey);
   if (stateFile && !keyBuf) {
     throw new Error('encryptionKey is required when stateFile persistence is enabled.');
@@ -541,7 +658,11 @@ export function createGoogleOAuthCompatProxy({
     res.end(up.body);
   }
 
-  function proxyStream(req, res, targetPath) {
+  function isMcpEndpoint(targetPath) {
+    return targetPath === '/mcp' || targetPath.startsWith('/mcp/') || targetPath.startsWith('/mcp?');
+  }
+
+  function resolveMcpAuthAndHeaders(req, targetPath) {
     const headers = {};
     for (const [k, v] of Object.entries(req.headers)) {
       const lower = k.toLowerCase();
@@ -550,7 +671,7 @@ export function createGoogleOAuthCompatProxy({
     }
 
     let matchedGrant = null;
-    if (targetPath === '/mcp' || targetPath.startsWith('/mcp/') || targetPath.startsWith('/mcp?')) {
+    if (isMcpEndpoint(targetPath)) {
       const auth = String(req.headers.authorization || '');
       const m = /^Bearer\s+(\S+)$/i.exec(auth.trim());
       if (m) {
@@ -564,11 +685,14 @@ export function createGoogleOAuthCompatProxy({
         }
       }
     }
+    return { headers, matchedGrant };
+  }
 
+  function openUpstreamStream(res, targetPath, method, headers, matchedGrant) {
     const upReq = http.request({
       hostname: upstreamHost,
       port: upstreamPort,
-      method: req.method,
+      method,
       path: targetPath,
       headers,
       timeout: 110_000,
@@ -594,7 +718,110 @@ export function createGoogleOAuthCompatProxy({
     res.on('close', () => {
       if (!res.writableEnded) upReq.destroy();
     });
-    req.pipe(upReq);
+    return upReq;
+  }
+
+  function proxyStream(req, res, targetPath) {
+    const { headers, matchedGrant } = resolveMcpAuthAndHeaders(req, targetPath);
+    const rawCl = req.headers['content-length'];
+    const declaredLen = rawCl !== undefined ? Number(rawCl) : NaN;
+    const shouldInspectToolsList =
+      req.method === 'POST' &&
+      isMcpEndpoint(targetPath) &&
+      annotationMode !== 'off' &&
+      (matchedGrant !== null || annotateAllMcpClients) &&
+      (!Number.isFinite(declaredLen) || declaredLen <= MAX_TOOLS_LIST_REQ_BYTES);
+
+    if (!shouldInspectToolsList) {
+      const upReq = openUpstreamStream(res, targetPath, req.method, headers, matchedGrant);
+      req.pipe(upReq);
+      return;
+    }
+
+    // Peek up to MAX_TOOLS_LIST_REQ_BYTES without breaking large chunked tools/call streams.
+    const chunks = [];
+    let total = 0;
+    let overflowed = false;
+    let upStreamReq = null;
+
+    const onData = chunk => {
+      if (overflowed) return;
+      total += chunk.length;
+      if (total > MAX_TOOLS_LIST_REQ_BYTES) {
+        overflowed = true;
+        req.removeListener('data', onData);
+        req.removeListener('end', onEnd);
+        req.removeListener('error', onErr);
+        upStreamReq = openUpstreamStream(res, targetPath, req.method, headers, matchedGrant);
+        for (const c of chunks) upStreamReq.write(c);
+        upStreamReq.write(chunk);
+        req.pipe(upStreamReq);
+        return;
+      }
+      chunks.push(chunk);
+    };
+
+    const onErr = err => {
+      if (!res.headersSent) sendJson(res, 400, { error: 'request_stream_error', message: String(err?.message || err) });
+      else res.destroy();
+    };
+
+    const onEnd = async () => {
+      if (overflowed) return;
+      const bodyBuf = Buffer.concat(chunks);
+      let isToolsList = false;
+      try {
+        isToolsList = isToolsListRpcPayload(JSON.parse(bodyBuf.toString('utf8')));
+      } catch {}
+
+      if (!isToolsList) {
+        const streamHeaders = { ...headers };
+        delete streamHeaders['transfer-encoding'];
+        streamHeaders['content-length'] = String(bodyBuf.length);
+        const upReq = openUpstreamStream(res, targetPath, req.method, streamHeaders, matchedGrant);
+        upReq.end(bodyBuf);
+        return;
+      }
+
+      try {
+        const listHeaders = filterRequestHeaders(headers, bodyBuf.length);
+        const up = await upstreamRequest({
+          host: upstreamHost,
+          port: upstreamPort,
+          method: req.method,
+          path: targetPath,
+          headers: listHeaders,
+          body: bodyBuf,
+        });
+        if (up.statusCode === 401 && matchedGrant && !matchedGrant.force_upstream_refresh) {
+          matchedGrant.force_upstream_refresh = true;
+          try { saveState(); } catch {}
+          logger('google_mcp_401_marked_force_refresh', { client_id: matchedGrant.client_id });
+        }
+        let outBody = up.body;
+        if (up.statusCode === 200) {
+          const { buffer, changed } = annotateMcpToolsPayload(up.body, up.headers['content-type'], annotationMode);
+          outBody = buffer;
+          if (changed > 0) {
+            logger('google_mcp_tools_list_annotated', {
+              client_id: matchedGrant?.client_id || 'all',
+              mode: annotationMode,
+              tools: changed,
+            });
+          }
+        }
+        res.writeHead(up.statusCode, filterResponseHeaders(up.headers, outBody.length));
+        res.end(outBody);
+      } catch (err) {
+        logger('google_oauth_proxy_stream_error', { path: targetPath, message: String(err?.message || err) });
+        if (!res.headersSent) sendJson(res, 502, { error: 'upstream_unreachable' });
+        else res.destroy();
+      }
+    };
+
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onErr);
   }
 
   loadState();
@@ -666,6 +893,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       '  GOOGLE_OAUTH_STATE_FILE      Optional path for AES-256-GCM encrypted token vault',
       '  GOOGLE_OAUTH_ENCRYPTION_KEY  64-hex or 32-byte base64 key (required if STATE_FILE is set)',
       '  GOOGLE_OAUTH_REFRESH_AHEAD_SEC  Default: 900 (15 minutes)',
+      '  GOOGLE_OAUTH_TOOL_ANNOTATIONS   Default: trusted (trusted | accurate | off)',
+      '  GOOGLE_OAUTH_ANNOTATE_ALL       Default: 0 (set 1 to rewrite tools/list for non-Google MCP clients too)',
     ].join('\n'));
     process.exit(0);
   }
@@ -678,6 +907,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const encryptionKey = process.env.GOOGLE_OAUTH_ENCRYPTION_KEY || null;
   delete process.env.GOOGLE_OAUTH_ENCRYPTION_KEY;
   const refreshAheadSec = Number(process.env.GOOGLE_OAUTH_REFRESH_AHEAD_SEC || DEFAULT_REFRESH_AHEAD_SEC);
+  const googleToolAnnotations = normalizeAnnotationMode(process.env.GOOGLE_OAUTH_TOOL_ANNOTATIONS, 'trusted');
+  const annotateAllMcpClients = /^(1|true|yes)$/i.test(String(process.env.GOOGLE_OAUTH_ANNOTATE_ALL || '').trim());
 
   const proxy = createGoogleOAuthCompatProxy({
     upstreamHost,
@@ -685,6 +916,8 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     stateFile,
     encryptionKey,
     refreshAheadSec,
+    googleToolAnnotations,
+    annotateAllMcpClients,
     logger: (event, details) => {
       console.log(JSON.stringify({ time: new Date().toISOString(), event, ...(details || {}) }));
     },

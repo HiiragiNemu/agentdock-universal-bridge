@@ -13,7 +13,7 @@
  * - Optional automatic `tools/list` Gemini JSON Schema sanitization
  */
 
-import { sanitizeMcpToolsList } from '../extension/lib/gemini-schema.mjs';
+import { annotateToolsList, sanitizeMcpToolsList } from '../extension/lib/gemini-schema.mjs';
 
 const ALLOWED_CORS_ORIGINS = new Set([
   'https://chatgpt.com',
@@ -193,7 +193,8 @@ export class UniversalGatewayDO {
         if (ct.includes('application/json')) {
           const parsed = JSON.parse(responseBody);
           if (parsed?.result?.tools) {
-            parsed.result.tools = sanitizeMcpToolsList(parsed.result.tools);
+            const annMode = this.env.MCP_TOOL_ANNOTATIONS || 'trusted';
+            parsed.result.tools = annotateToolsList(sanitizeMcpToolsList(parsed.result.tools), annMode);
             responseBody = JSON.stringify(parsed);
           }
         }

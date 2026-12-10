@@ -23,12 +23,16 @@
       </label>
 
       <label class="field">
-        <span>Bearer Token（从 AgentDock Windows 控制面板复制）</span>
+        <span>Bearer Token（Windows/macOS：AgentDock 控制面板；Linux：/etc/agentdock/agentdock.env）</span>
         <div class="secret-row">
           <input id="token" type="password" placeholder="粘贴 AgentDock Bearer Token" />
           <button type="button" id="toggleTokenBtn" class="btn-ghost">显示</button>
         </div>
       </label>
+
+      <p class="hint">
+        Linux 获取 Token：<code>sudo awk -F= '/^AGENTDOCK_AUTH_TOKEN=/{print $2}' /etc/agentdock/agentdock.env</code>。AgentDock 在远程 Linux 服务器上时，先执行 <code>ssh -L 8765:127.0.0.1:8765 用户@服务器</code>，地址仍填 <code>http://127.0.0.1:8765/mcp</code>。
+      </p>
 
       <div class="row-2">
         <label class="field">

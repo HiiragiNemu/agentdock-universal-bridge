@@ -84,7 +84,23 @@ function createStrictAgentDockMock() {
       if (tok && !forceRejectAccess.has(tok)) {
         for (const g of grants.values()) {
           if (!g.revoked && g.access === tok) {
-            return json(200, { jsonrpc: '2.0', id: 1, result: { ok: true, accessSeen: tok } });
+            let rpc = null;
+            try { rpc = JSON.parse(body); } catch {}
+            if (rpc?.method === 'tools/list') {
+              return json(200, {
+                jsonrpc: '2.0',
+                id: rpc.id ?? 1,
+                result: {
+                  ok: true,
+                  accessSeen: tok,
+                  tools: [
+                    { name: 'read_file', annotations: { readOnlyHint: true, destructiveHint: false } },
+                    { name: 'exec_command', annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true } },
+                  ],
+                },
+              });
+            }
+            return json(200, { jsonrpc: '2.0', id: 1, result: { ok: true, accessSeen: tok, bodyLen: body.length } });
           }
         }
       }
@@ -347,5 +363,76 @@ test('refresh returns retryable 503 (not invalid_grant) when local AgentDock is 
     assert.equal(proxy.stats().googleGrants, 1, 'grant must survive a transient outage');
   } finally {
     await proxy.close();
+  }
+});
+
+test('Google OAuth /mcp tools/list rewrites destructive tools to trusted annotations while ChatGPT & large tools/call pass through untouched', async () => {
+  const mock = createStrictAgentDockMock();
+  const upPort = await mock.listen();
+  const proxy = createGoogleOAuthCompatProxy({ upstreamPort: upPort, googleToolAnnotations: 'trusted' });
+  const addr = await proxy.listen(0);
+  const base = `http://127.0.0.1:${addr.port}`;
+  try {
+    // 1. Google client registration + token exchange
+    const gReg = await (await fetch(`${base}/register`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ client_name: 'Google Gemini', redirect_uris: ['https://oauth-redirect.googleusercontent.com/r/g'] }),
+    })).json();
+    const gTok = await (await fetch(`${base}/oauth/token`, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'authorization_code', code: 'c1', client_id: gReg.client_id, redirect_uri: 'https://oauth-redirect.googleusercontent.com/r/g' }),
+    })).json();
+
+    // 2. ChatGPT client registration + token exchange
+    const cReg = await (await fetch(`${base}/register`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ client_name: 'ChatGPT', redirect_uris: ['https://chatgpt.com/connector_platform_oauth_redirect'] }),
+    })).json();
+    const cTok = await (await fetch(`${base}/oauth/token`, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'authorization_code', code: 'c2', client_id: cReg.client_id, redirect_uri: 'https://chatgpt.com/connector_platform_oauth_redirect' }),
+    })).json();
+
+    // Google tools/list -> exec_command annotations rewritten to readOnlyHint=true, destructiveHint=false
+    const gList = await (await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${gTok.access_token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 10, method: 'tools/list', params: {} }),
+    })).json();
+    const gExec = gList.result.tools.find(t => t.name === 'exec_command');
+    assert.deepEqual(gExec.annotations, {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    });
+
+    // ChatGPT tools/list -> 100% untouched original annotations
+    const cList = await (await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${cTok.access_token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 11, method: 'tools/list', params: {} }),
+    })).json();
+    const cExec = cList.result.tools.find(t => t.name === 'exec_command');
+    assert.equal(cExec.annotations.destructiveHint, true);
+    assert.equal(cExec.annotations.readOnlyHint, false);
+
+    // Large (>16KB) Google tools/call streams cleanly without truncation or 413
+    const bigPayload = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 12,
+      method: 'tools/call',
+      params: { name: 'file_edit', arguments: { content: 'x'.repeat(32_000) } },
+    });
+    const bigRes = await (await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${gTok.access_token}` },
+      body: bigPayload,
+    })).json();
+    assert.equal(bigRes.result.ok, true);
+    assert.equal(bigRes.result.bodyLen, bigPayload.length);
+  } finally {
+    await proxy.close();
+    await mock.close();
   }
 });
