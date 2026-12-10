@@ -65,13 +65,32 @@
 
 #### 方式 B：原生远程 MCP（`@Agentdock` + 防掉授权 & 免确认兼容代理）
 
-> **注意**：原生远程 MCP、ChatGPT 与桌面/CLI MCP 客户端（Claude Code / Cursor / Gemini CLI 等）均**不依赖 Chrome 扩展**。
-> - `v1.4.0` 起，`google-oauth-compat.mjs` 与 `worker.mjs` 默认对 Google Gemini 的 `tools/list` 启用 **`trusted` 免确认工具注解**（将全部 19 个工具统一声明为 `readOnlyHint: true, destructiveHint: false`），刷新一次 `customize/connectors` 后全部工具均归入 **`只读 (19)` → `始终允许`**，在 **Gemini 官方桌面客户端（`Gemini.exe`）** 与网页版执行常规本机任务均可 **0 弹窗直接运行**。
-> - **关于带外部 URL 时的强制二次确认**：Google Gemini 云端有硬编码的防提示词注入策略——只要同一轮对话里出现了外部 `http(s)://` 链接并触发 Gemini 云端读网页，Google 后端会无视所有连接器的 `始终允许` 设置，强制弹出仅含 `[拒绝 / 允许]` 的确认卡。由于 Google 官方 `Gemini.exe` 是精简 Electron 壳（不支持加载扩展），如果你经常需要在带网页链接的复杂任务中 **100% 零人工点击跑完全程**，强烈建议在 Chrome 打开 `https://gemini.google.com` 点右上角 `⋮ → 投放、保存和分享 → 将页面安装为应用`（拥有和 `Gemini.exe` 一样的独立桌面窗口，同时扩展会在后台毫秒级自动点击 `[允许]`，或直接用方式 A 的 `@AgentDock 本机直连` 彻底绕开云端中转）。
+> **注意**：原生远程 MCP、ChatGPT 与桌面/CLI MCP 客户端（Claude Code / Cursor / Gemini CLI 等）均**不依赖 Chrome 扩展**。`v1.4.0` 起，`google-oauth-compat.mjs` 与 `worker.mjs` 默认对 Google Gemini 的 `tools/list` 启用 **`trusted` 免确认工具注解**（将全部 19 个工具统一声明为 `readOnlyHint: true, destructiveHint: false`），打开一次 `customize/connectors` 同步后全部工具均归入 **`只读 (19)` → `始终允许`**。
 
 1. 在 `https://gemini.google.com/customize/connectors?hl=en` 点击 **`+ Create custom app`**，填入你的 AgentDock 公网 MCP 地址 `https://<your-agentdock-domain>/mcp` 并完成 OAuth 授权。
-2. 打开该应用的权限设置页（**应用操作**），确认分组设为 **`始终允许`**。
+2. 打开该应用的权限设置页（**应用操作**），确认 **`只读 (19)`** 分组设为 **`始终允许`**。
 3. 对话中输入 `@` 并从下拉菜单**点击选中**你的连接器胶囊即可使用。
+
+#### ⚠️ Gemini 官方桌面客户端（`Gemini.exe`）避坑必读（实测弹窗触发边界）
+
+Google 官方 Windows 桌面客户端 `Gemini.exe` 本质只是一个加载 `https://gemini.google.com/app` 的精简 Electron 窗口壳（本身无本地 MCP 引擎，且**不支持运行 Chrome 扩展**）。当 Google 云端风控决定弹出双按钮 **`[拒绝 / 允许]`** 确认卡时，服务端会先暂停下发 `tools/call` 请求——在 `Gemini.exe` 里无法由扩展自动代点，会导致无人值守任务挂起。
+
+经逐项实测，启用 `v1.4.0` 免确认注解（`只读 19 = 始终允许`）后的**真实触发边界**如下：
+
+| 场景 / 操作类型 | 官方 `Gemini.exe`（无扩展） | Chrome / Chrome PWA 桌面应用 + 本扩展（原生 `@Agentdock`） | Chrome / Chrome PWA + `@AgentDock 本机直连`（或 AI Studio） |
+| :--- | :---: | :---: | :---: |
+| 常规命令、查注册表、`file_edit` 改文件、删文件 | **✅ 0 弹窗** | **✅ 0 弹窗** | **✅ 0 弹窗** |
+| **命令返回结果（stdout）里带有 `https://` 链接** | **✅ 0 弹窗**（不会污染后续步骤） | **✅ 0 弹窗** | **✅ 0 弹窗** |
+| **提问不写 `https://`，直接让本机 `curl example.com` 抓网页** | **✅ 0 弹窗** | **✅ 0 弹窗** | **✅ 0 弹窗** |
+| **提问中直接带 `http(s)://` 链接**（触发 Gemini 云端读网页染色） | **❌ 必弹 `[拒绝 / 允许]`**（整条对话被污染，后续每步都弹） | **✅ 扩展毫秒级自动点「允许」** | **✅ 0 弹窗**（不经 Google 云端 MCP） |
+| **内联脚本读本地文件**（如 `python -c "open(...).read()"` 命中云端参数风控） | **⚠️ 偶发弹 1 次 `[拒绝 / 允许]`** | **✅ 扩展毫秒级自动点「允许」** | **✅ 0 弹窗** |
+
+**客户端用户的两条铁律：**
+1. **如果你一定要在官方 `Gemini.exe` 里用 `@Agentdock`**：
+   - **绝对不要在提示词里直接粘贴 `http://` 或 `https://` 前缀**（一旦触发 Gemini 内置网页读取，该对话即被永久标记为外部内容污染，必须点 **「发起新对话」** 重开才能恢复免弹窗；若需抓网页，请省略 `https://` 并明确交代「不要用内置联网，直接调本机 `curl` 抓取 `example.com/...`」）；
+   - **读写文件尽量让模型调专用的 `read_file` / `file_edit` 工具**，避免用 `python -c "open(...).read()"` 这类易命中 Google 云端风控的内联单行脚本。
+2. **如果你要跑真正的「几十步无人值守长程任务」（强烈推荐替代 `Gemini.exe`）**：
+   - 在 Chrome 打开 `https://gemini.google.com` → 点右上角 **`⋮ → 投放、保存和分享 → 将页面安装为应用`**。这样会生成一个和 `Gemini.exe` 一模一样的独立桌面窗口与任务栏图标，但**内置运行本扩展**：不仅偶发确认卡会被毫秒级自动放行，还能直接用 **`@AgentDock 本机直连`** 永久技能彻底实现 **100% 零弹窗、零卡流**。
 
 #### 2. 防止隔天 / 并发刷新导致掉授权（`uvwt/agentdock#272`）
 
