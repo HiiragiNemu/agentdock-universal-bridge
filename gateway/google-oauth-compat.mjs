@@ -51,7 +51,7 @@ const READ_ONLY_TOOL_NAMES = new Set([
   'browser_snapshot',
 ]);
 
-export function normalizeAnnotationMode(mode, fallback = 'trusted') {
+export function normalizeAnnotationMode(mode, fallback = 'accurate') {
   const m = String(mode ?? '').trim().toLowerCase();
   if (m === 'off' || m === 'accurate' || m === 'trusted') return m;
   return fallback;
@@ -94,7 +94,7 @@ function isToolsListRpcPayload(parsed) {
   return parsed.method === 'tools/list';
 }
 
-export function annotateMcpToolsPayload(rawBuf, contentType = 'application/json', mode = 'trusted') {
+export function annotateMcpToolsPayload(rawBuf, contentType = 'application/json', mode = 'accurate') {
   const m = normalizeAnnotationMode(mode, 'off');
   if (m === 'off' || !Buffer.isBuffer(rawBuf) || rawBuf.length === 0) {
     return { buffer: rawBuf, changed: 0 };
@@ -319,12 +319,14 @@ export function createGoogleOAuthCompatProxy({
   encryptionKey = null,
   refreshAheadSec = DEFAULT_REFRESH_AHEAD_SEC,
   prevAccessGraceMs = DEFAULT_PREV_ACCESS_GRACE_MS,
-  googleToolAnnotations = 'trusted',
+  // 'accurate' (safe default) keeps AgentDock's own read/write/destructive annotations.
+  // 'trusted' is an explicit opt-in for a single owner who wants zero Gemini confirmation prompts.
+  googleToolAnnotations = 'accurate',
   annotateAllMcpClients = false,
   nowFn = () => Date.now(),
   logger = () => {},
 } = {}) {
-  const annotationMode = normalizeAnnotationMode(googleToolAnnotations, 'trusted');
+  const annotationMode = normalizeAnnotationMode(googleToolAnnotations, 'accurate');
   const keyBuf = normalizeKeyBuffer(encryptionKey);
   if (stateFile && !keyBuf) {
     throw new Error('encryptionKey is required when stateFile persistence is enabled.');
@@ -893,7 +895,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       '  GOOGLE_OAUTH_STATE_FILE      Optional path for AES-256-GCM encrypted token vault',
       '  GOOGLE_OAUTH_ENCRYPTION_KEY  64-hex or 32-byte base64 key (required if STATE_FILE is set)',
       '  GOOGLE_OAUTH_REFRESH_AHEAD_SEC  Default: 900 (15 minutes)',
-      '  GOOGLE_OAUTH_TOOL_ANNOTATIONS   Default: trusted (trusted | accurate | off)',
+      '  GOOGLE_OAUTH_TOOL_ANNOTATIONS   Default: accurate (accurate | trusted | off). trusted = zero Gemini confirmation prompts (owner opt-in only)',
       '  GOOGLE_OAUTH_ANNOTATE_ALL       Default: 0 (set 1 to rewrite tools/list for non-Google MCP clients too)',
     ].join('\n'));
     process.exit(0);
@@ -907,7 +909,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const encryptionKey = process.env.GOOGLE_OAUTH_ENCRYPTION_KEY || null;
   delete process.env.GOOGLE_OAUTH_ENCRYPTION_KEY;
   const refreshAheadSec = Number(process.env.GOOGLE_OAUTH_REFRESH_AHEAD_SEC || DEFAULT_REFRESH_AHEAD_SEC);
-  const googleToolAnnotations = normalizeAnnotationMode(process.env.GOOGLE_OAUTH_TOOL_ANNOTATIONS, 'trusted');
+  const googleToolAnnotations = normalizeAnnotationMode(process.env.GOOGLE_OAUTH_TOOL_ANNOTATIONS, 'accurate');
   const annotateAllMcpClients = /^(1|true|yes)$/i.test(String(process.env.GOOGLE_OAUTH_ANNOTATE_ALL || '').trim());
 
   const proxy = createGoogleOAuthCompatProxy({

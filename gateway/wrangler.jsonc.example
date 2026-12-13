@@ -6,7 +6,8 @@
   "vars": {
     "PUBLIC_ORIGIN": "https://your-gateway.workers.dev",
     "PERSISTENT_REFRESH": "true",
-    "GEMINI_SANITIZE_SCHEMAS": "true"
+    "GEMINI_SANITIZE_SCHEMAS": "true",
+    "MCP_TOOL_ANNOTATIONS": "accurate"
   },
   "durable_objects": {
     "bindings": [

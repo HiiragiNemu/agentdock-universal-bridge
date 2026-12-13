@@ -368,7 +368,10 @@
     } else if (realUserTurns > state.lastRealUserTurnCount) {
       state.lastRealUserTurnCount = realUserTurns;
       state.autoSteps = 0;
-      if (state.halted && state.haltReason === 'cap') {
+      state.repeatSignature = '';
+      state.repeatStreak = 0;
+      state.geminiStuckRecoveryCount = 0;
+      if (state.halted && (state.haltReason === 'cap' || state.haltReason === 'loop')) {
         state.halted = false;
         state.haltReason = '';
       }
@@ -381,8 +384,12 @@
     const batchFencedHashes = [];
     for (const codeEl of codeNodes) {
       if (isInsideUserTurn(codeEl)) continue;
-      // Skip AI Studio native function-call argument blocks and private Thought accordion drafts!
-      if (codeEl.closest('ms-function-call-chunk, ms-applet-function-call-chunk, ms-thought-chunk, .thought-container')) continue;
+      // Skip AI Studio native function-call argument blocks and private Thought accordion drafts (both AI Studio & Gemini Web)!
+      if (
+        codeEl.closest(
+          'ms-function-call-chunk, ms-applet-function-call-chunk, ms-thought-chunk, .thought-container, model-thoughts, .thoughts-container, .thoughts-content, [data-test-id*="thought" i]'
+        )
+      ) continue;
       // Prefer outer ms-code-block / code-block over inner <pre> so language header (.title-text) is visible inside blockContainer
       const blockContainer = codeEl.closest('ms-code-block, code-block') || codeEl.closest('pre') || codeEl;
       const preEl = codeEl.closest('pre') || blockContainer;
@@ -758,7 +765,7 @@
   const USER_SEND_BUTTON_SELECTOR =
     SITE === 'aistudio'
       ? 'ms-run-button button, button[aria-label="Run" i], button[aria-label*="Rerun" i], button[aria-label*="重新运行"]'
-      : 'button[aria-label*="Send" i], button[aria-label*="发送"], button.send-button';
+      : 'gem-icon-button.send-button button, button[aria-label*="Send" i], button[aria-label*="发送"], button.send-button';
   document.addEventListener(
     'click',
     e => {
@@ -1683,11 +1690,25 @@
     return (last?.textContent || '').trim().length;
   }
 
+  function isLatestGeminiTurnNativeMcp() {
+    if (SITE !== 'gemini') return false;
+    const queries = document.querySelectorAll('user-query');
+    if (queries.length === 0) return false;
+    const lastQuery = queries[queries.length - 1];
+    return Boolean(
+      lastQuery.querySelector(
+        'span[data-mention-tool-name^="custom_mcp__"], span[data-at-mention-chip="true"][data-mention-tool-name*="custom_mcp"]'
+      )
+    );
+  }
+
   function checkGeminiMcpHang() {
     if (SITE !== 'gemini' || state.contextInvalidated) return;
     const streaming = isModelStreaming();
     const connectingText = isGeminiConnectingToAgentDock();
-    if (streaming) {
+    const nativeMcpTurn = connectingText || isLatestGeminiTurnNativeMcp();
+    // Never interrupt normal Gemini chats or @AgentDock 本机直连 Skill chats while Neon/Hydrogen thinks deeply!
+    if (streaming && nativeMcpTurn) {
       const curLen = getGeminiLatestResponseTextLen();
       // Reset stall clock whenever model output is actively growing (unless explicitly stuck on "正在连接 Agentdock")
       if (!connectingText && state.geminiLastStreamLen >= 0 && curLen !== state.geminiLastStreamLen) {
@@ -1699,21 +1720,33 @@
         }
         return;
       }
+      // For silent native MCP spins (no "正在连接 Agentdock" text), only treat as stalled when output is truly empty (curLen === 0)
+      if (!connectingText && curLen > 0) {
+        state.geminiLastStreamLen = curLen;
+        state.geminiConnectingSince = 0;
+        if (state.geminiStuckAlerted) {
+          state.geminiStuckAlerted = false;
+          renderHud();
+        }
+        return;
+      }
       state.geminiLastStreamLen = curLen;
       if (!state.geminiConnectingSince) {
         state.geminiConnectingSince = Date.now();
       }
       const elapsed = Date.now() - state.geminiConnectingSince;
-      if (elapsed >= 45000 && !state.geminiStuckAlerted) {
+      const alertMs = connectingText ? 45000 : 70000;
+      const recoverMs = connectingText ? 50000 : 75000;
+      if (elapsed >= alertMs && !state.geminiStuckAlerted) {
         state.geminiStuckAlerted = true;
         state.statusText = connectingText
-          ? '提示：Gemini 原生 MCP 已卡在「正在连接 Agentdock」超过 45 秒。即将自动停止重试，或改用「⚡ 开启本机直连长程模式」彻底摆脱云端卡流！'
-          : '提示：Gemini 网页版响应已静止转圈超过 45 秒（Google processSession 卡流）。点「🔄 停止并重试」或等待自动恢复！';
+          ? '提示：Gemini 原生 MCP 已卡在「正在连接 Agentdock」超过 45 秒。即将自动停止重试，或改用「@AgentDock 本机直连」永久技能彻底摆脱云端卡流！'
+          : '提示：Gemini 原生 @Agentdock 响应已空转超过 70 秒（Google processSession 卡流）。点「🔄 停止并重试」或等待自动恢复！';
         renderHud();
       }
       if (
-        elapsed >= 50000 &&
-        (state.autoApproveGeminiMcp || state.autoRun) &&
+        elapsed >= recoverMs &&
+        state.autoApproveGeminiMcp &&
         !state.halted &&
         !state.busy &&
         state.geminiStuckRecoveryCount < 3

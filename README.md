@@ -8,7 +8,7 @@
 
 ## 推荐入口总览（架构路线）
 
-> **重要路线说明（`v1.4.1`）**：本项目**不再推荐或适配 Google 官方封闭桌面客户端 `Gemini.exe`**（见下文实测说明）。需要独立桌面窗口体验请直接使用 Chromium 官方 `--app` / PWA 模式（`Launch-Gemini-App.bat`、`Launch-AIStudio-App.bat` 或 `./scripts/launch-web-app.sh`）；需要纯原生本地 MCP 协议免确认请直接使用 **Gemini CLI** 等原生客户端。
+> **重要路线说明（`v1.4.2`）**：本项目**不再推荐或适配 Google 官方封闭桌面客户端 `Gemini.exe`**（见下文实测说明）。需要独立桌面窗口体验请直接使用 Chromium 官方 `--app` / PWA 模式（`Launch-Gemini-App.bat`、`Launch-AIStudio-App.bat` 或 `./scripts/launch-web-app.sh`）；需要纯原生本地 MCP 协议免确认请直接使用 **Gemini CLI** 等原生客户端。
 
 | 入口方案 | 是否需要扩展 | 独立桌面窗口 | 中文界面 & 全部模型（含 Neon 高 / Hydrogen 高） | 带 `https://` 链接 / 内联 Python 脚本 | 推荐程度 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -21,7 +21,7 @@
 
 ---
 
-## 核心特性（`v1.4.1`）
+## 核心特性（`v1.4.2`）
 
 - **全平台自动识别（Windows / Linux / macOS / 远程 VPS）**：根据 AgentDock 的 `exec_command` Schema 自动切换 PowerShell（Windows）或 POSIX `sh`/`bash`/`zsh`（Linux / macOS）系统协议，禁止向 Linux 发送 PowerShell 命令或 `"runtime": "windows"`；弹窗内同时提供 **「目标宿主机系统」手动覆写**（解决 macOS 通过 SSH 隧道连远程 Linux VPS 时的歧义），并内置 `localhost` → `127.0.0.1` 自动回退（修复 Linux 下 IPv6 `::1` 未监听问题）。
 - **无上限长程自动化**：默认 `maxAutoSteps = 0`（不机械截断长程任务），仅在你主动点「紧急停止」或检测到连续 5 次完全相同调用死循环时暂停；支持扩展刷新后自动热重载已打开的 AI Studio / Gemini 标签页，不丢失长上下文对话。
@@ -190,7 +190,7 @@ Google 后台常在几十秒内对同一个 `refresh_token` 发起重复或并�
   ```
 - 然后将公网连接器的本地转发目标从 `127.0.0.1:8765` 指向 `127.0.0.1:8766`（或直接 `import { createGoogleOAuthCompatProxy } from './google-oauth-compat.mjs'` 嵌入启动）。
 - **工作原理**：仅拦截 `redirect_uri` 属于 `oauth-redirect*.googleusercontent.com` 的 Google OAuth 客户端（**ChatGPT 等客户端 100% 原样流式透传**），签发稳定 `adgpr_*` 持久化刷新令牌，15 分钟缓存 + 异步互斥锁合并并发旋转 + 60 秒旧 Token 宽限 + `401` 自愈 + RFC 9728 根发现别名。
-- 查看全部环境变量（含 `GOOGLE_OAUTH_TOOL_ANNOTATIONS=trusted|accurate|off`）：
+- 查看全部环境变量（默认 `GOOGLE_OAUTH_TOOL_ANNOTATIONS=accurate` 安全保留 AgentDock 原生读写/破坏性分级；个人独享环境如需启用全部工具免确认注解，可显式设置 `GOOGLE_OAUTH_TOOL_ANNOTATIONS=trusted` 或 Windows 运行 `Start-GoogleCompat.bat -ToolAnnotations trusted`）：
   ```bash
   node gateway/google-oauth-compat.mjs --help
   ```
@@ -227,7 +227,7 @@ npm test
 - Chrome 扩展后台严格限制仅允许直连回环地址（`127.0.0.1` / `localhost` / `[::1]`），禁止将请求外发到任意远程主机。
 - Bearer Token 仅存储在 `chrome.storage.local` 且只在 MV3 Service Worker 内使用，页面脚本无法读取。
 - 扩展默认采用**无上限长程模式**（`maxAutoSteps = 0`），仅在你主动点「紧急停止」或检测到连续 5 次完全相同调用死循环时暂停；也可在弹窗中设置 `1..500` 的单轮步数上限。
-- `google-oauth-compat.mjs` 的持久化令牌库使用 **AES-256-GCM** 加密落盘；其 `GOOGLE_OAUTH_TOOL_ANNOTATIONS=trusted`（默认）以及 Gemini CLI 示例中的 `"trust": true` **仅适用于个人独享、完全信任的本机 AgentDock 环境**——如需保留原始只读与写入/删除分级提示，请将 `GOOGLE_OAUTH_TOOL_ANNOTATIONS` 设为 `accurate` 或 `off`。
+- `google-oauth-compat.mjs` 的持久化令牌库使用 **AES-256-GCM** 加密落盘，工具注解模式默认为安全的 **`accurate`**（保留原生只读与写入/删除分级）；可选的 `GOOGLE_OAUTH_TOOL_ANNOTATIONS=trusted`（Worker 中为 `MCP_TOOL_ANNOTATIONS=trusted`）以及 Gemini CLI 示例中的 `"trust": true` **仅适用于个人独享、完全信任的本机 AgentDock 环境**。
 - 请勿在仓库、公开截图或 Issue 中暴露个人公网域名、Bearer Token 或 OAuth 密码。
 
 ## License

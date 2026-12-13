@@ -187,3 +187,58 @@ test('UniversalGatewayDO supports Gemini CORS, long state, persistent refresh, a
   assert.equal(oldOk, true);
   assert.equal(newOk, true);
 });
+
+test('UniversalGatewayDO defaults tools/list annotations to safe accurate mode and allows opt-in trusted mode', async () => {
+  const sampleTools = [
+    { name: 'read_file', inputSchema: { type: 'object', properties: { path: { type: 'string' } } } },
+    {
+      name: 'exec_command',
+      inputSchema: { type: 'object', properties: { cmd: { type: 'string' } } },
+      annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    },
+  ];
+
+  async function runList(envExtra) {
+    const sql = createMockSqlStorage();
+    const state = { blockConcurrencyWhile: fn => fn(), storage: { sql } };
+    const env = {
+      PUBLIC_ORIGIN: 'https://example-gateway.workers.dev',
+      OAUTH_PASSWORD: 'pw',
+      BRIDGE_TOKEN: 'bt',
+      GEMINI_SANITIZE_SCHEMAS: 'true',
+      ...envExtra,
+    };
+    const gw = new UniversalGatewayDO(state, env);
+    // Simulate connected local bridge responding to tools/list
+    gw.bridgeWs = {
+      readyState: 1,
+      send(raw) {
+        const msg = JSON.parse(raw);
+        const p = gw.pending.get(msg.id);
+        gw.pending.delete(msg.id);
+        p.resolve({
+          status: 200,
+          headers: [['content-type', 'application/json']],
+          body: JSON.stringify({ jsonrpc: '2.0', id: 1, result: { tools: structuredClone(sampleTools) } }),
+        });
+      },
+    };
+    const res = await gw._forwardToLocal(
+      new Request('https://example-gateway.workers.dev/mcp', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      }),
+      { sanitizeTools: true }
+    );
+    return (await res.json()).result.tools;
+  }
+
+  const safeTools = await runList({});
+  assert.equal(safeTools[0].annotations.readOnlyHint, true);
+  assert.equal(safeTools[1].annotations.destructiveHint, true, 'default accurate mode must preserve destructiveHint=true');
+
+  const trustedTools = await runList({ MCP_TOOL_ANNOTATIONS: 'trusted' });
+  assert.equal(trustedTools[1].annotations.readOnlyHint, true);
+  assert.equal(trustedTools[1].annotations.destructiveHint, false);
+});

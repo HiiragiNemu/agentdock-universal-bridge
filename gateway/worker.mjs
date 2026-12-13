@@ -193,7 +193,8 @@ export class UniversalGatewayDO {
         if (ct.includes('application/json')) {
           const parsed = JSON.parse(responseBody);
           if (parsed?.result?.tools) {
-            const annMode = this.env.MCP_TOOL_ANNOTATIONS || 'trusted';
+            // Safe default keeps AgentDock's annotations; set MCP_TOOL_ANNOTATIONS=trusted to opt in to zero prompts.
+            const annMode = this.env.MCP_TOOL_ANNOTATIONS || 'accurate';
             parsed.result.tools = annotateToolsList(sanitizeMcpToolsList(parsed.result.tools), annMode);
             responseBody = JSON.stringify(parsed);
           }

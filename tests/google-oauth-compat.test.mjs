@@ -417,6 +417,31 @@ test('Google OAuth /mcp tools/list rewrites destructive tools to trusted annotat
     assert.equal(cExec.annotations.destructiveHint, true);
     assert.equal(cExec.annotations.readOnlyHint, false);
 
+    // Safe default (no explicit option) must keep AgentDock's original destructive annotations for Google too
+    const safeProxy = createGoogleOAuthCompatProxy({ upstreamPort: upPort });
+    const safeAddr = await safeProxy.listen(0);
+    try {
+      const safeBase = `http://127.0.0.1:${safeAddr.port}`;
+      const sReg = await (await fetch(`${safeBase}/register`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ client_name: 'Google Gemini', redirect_uris: ['https://oauth-redirect.googleusercontent.com/r/s'] }),
+      })).json();
+      const sTok = await (await fetch(`${safeBase}/oauth/token`, {
+        method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ grant_type: 'authorization_code', code: 'c3', client_id: sReg.client_id, redirect_uri: 'https://oauth-redirect.googleusercontent.com/r/s' }),
+      })).json();
+      const sList = await (await fetch(`${safeBase}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${sTok.access_token}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 13, method: 'tools/list', params: {} }),
+      })).json();
+      const sExec = sList.result.tools.find(t => t.name === 'exec_command');
+      assert.equal(sExec.annotations.destructiveHint, true, 'default mode must be safe (accurate)');
+      assert.equal(sExec.annotations.readOnlyHint, false);
+    } finally {
+      await safeProxy.close();
+    }
+
     // Large (>16KB) Google tools/call streams cleanly without truncation or 413
     const bigPayload = JSON.stringify({
       jsonrpc: '2.0',

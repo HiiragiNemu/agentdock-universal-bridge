@@ -28,6 +28,7 @@ export COMPAT_LISTEN_HOST="${COMPAT_LISTEN_HOST:-127.0.0.1}"
 export COMPAT_LISTEN_PORT="${COMPAT_LISTEN_PORT:-8766}"
 export AGENTDOCK_UPSTREAM_HOST="${AGENTDOCK_UPSTREAM_HOST:-127.0.0.1}"
 export AGENTDOCK_UPSTREAM_PORT="${AGENTDOCK_UPSTREAM_PORT:-8765}"
-export GOOGLE_OAUTH_TOOL_ANNOTATIONS="${GOOGLE_OAUTH_TOOL_ANNOTATIONS:-trusted}"
+# accurate = keep AgentDock's own annotations (safe default); trusted = zero Gemini prompts (owner opt-in)
+export GOOGLE_OAUTH_TOOL_ANNOTATIONS="${GOOGLE_OAUTH_TOOL_ANNOTATIONS:-accurate}"
 
 exec node "$REPO_ROOT/gateway/google-oauth-compat.mjs"
