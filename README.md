@@ -8,7 +8,7 @@
 
 ## 推荐入口总览（架构路线）
 
-> **重要路线说明（`v1.4.2`）**：本项目**不再推荐或适配 Google 官方封闭桌面客户端 `Gemini.exe`**（见下文实测说明）。需要独立桌面窗口体验请直接使用 Chromium 官方 `--app` / PWA 模式（`Launch-Gemini-App.bat`、`Launch-AIStudio-App.bat` 或 `./scripts/launch-web-app.sh`）；需要纯原生本地 MCP 协议免确认请直接使用 **Gemini CLI** 等原生客户端。
+> **重要路线说明（`v1.5.0`）**：本项目**不再推荐或适配 Google 官方封闭桌面客户端 `Gemini.exe`**（见下文实测说明）。需要独立桌面窗口体验请直接使用 Chromium 官方 `--app` / PWA 模式（`Launch-Gemini-App.bat`、`Launch-AIStudio-App.bat` 或 `./scripts/launch-web-app.sh`）；需要纯原生本地 MCP 协议免确认请直接使用 **Gemini CLI** 等原生客户端。
 
 | 入口方案 | 是否需要扩展 | 独立桌面窗口 | 中文界面 & 全部模型（含 Neon 高 / Hydrogen 高） | 带 `https://` 链接 / 内联 Python 脚本 | 推荐程度 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -21,7 +21,14 @@
 
 ---
 
-## 核心特性（`v1.4.2`）
+## 核心特性（`v1.5.0`）
+
+- **抗前端 DOM 改版设计（3 层语义 + 结构自适配，协议层 0 DOM 依赖）**：
+  - **MCP 传输层 / OAuth 网关 / 原生客户端（Gemini CLI、Claude Code、Cursor、ChatGPT）**：**0% DOM 依赖**，完全走标准 HTTP / JSON-RPC 2.0 / OAuth 2.1，任何网页改版都不会影响。
+  - **浏览器扩展 UI 适配层（`extension/content.js`）**：采用 **3 层容错发现**——① 站点精确选择器 → ② 标准 WAI-ARIA 语义属性（中英文 `role="textbox"` / `aria-label`）→ ③ **纯结构启发式回退**（底部视口最大输入框、相邻提交按钮 + 键盘 `Enter`/`Ctrl+Enter`、标准 HTML `pre code` JSON 工具名校验、`[拒绝 + 允许]` 按钮语义配对）——即便 Google 整体重命名 `input-area-v2` / `gem-icon-button` / `remy-confirmation-card-v2` / `code-block` 等自定义标签仍可正常工作；极端改版无法定位输入框时也会优雅降级到剪贴板并给出明确提示，绝不静默卡死。
+- **智能防误杀看门狗（`v1.5.0` 修复长思考被 50s 误停问题）**：
+  - 将「自动点允许」与「原生连接真卡死自动重试」彻底拆分为独立开关；
+  - 实时追踪最新 `<model-response>` 的完整活跃文本与思考状态指纹（如 `Setting up local model file directories` 或 `立即回答` 按钮），**只要思考文案或内容仍在推进就立即重置计时**，仅在完全零变化 ≥120s（思考阶段 ≥180s）且满足冷却与防连发熔断（最多 2 次）时才会触发重试，绝不再误杀正常的长命令与深度思考。
 
 - **全平台自动识别（Windows / Linux / macOS / 远程 VPS）**：根据 AgentDock 的 `exec_command` Schema 自动切换 PowerShell（Windows）或 POSIX `sh`/`bash`/`zsh`（Linux / macOS）系统协议，禁止向 Linux 发送 PowerShell 命令或 `"runtime": "windows"`；弹窗内同时提供 **「目标宿主机系统」手动覆写**（解决 macOS 通过 SSH 隧道连远程 Linux VPS 时的歧义），并内置 `localhost` → `127.0.0.1` 自动回退（修复 Linux 下 IPv6 `::1` 未监听问题）。
 - **无上限长程自动化**：默认 `maxAutoSteps = 0`（不机械截断长程任务），仅在你主动点「紧急停止」或检测到连续 5 次完全相同调用死循环时暂停；支持扩展刷新后自动热重载已打开的 AI Studio / Gemini 标签页，不丢失长上下文对话。

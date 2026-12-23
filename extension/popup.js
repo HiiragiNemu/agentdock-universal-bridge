@@ -53,6 +53,7 @@ async function init() {
     $('autoSubmit').checked = c.autoSubmit !== false;
     $('autoAttachAiStudio').checked = c.autoAttachAiStudio !== false;
     $('autoApproveGeminiMcp').checked = c.autoApproveGeminiMcp !== false;
+    $('autoRecoverGeminiHang').checked = c.autoRecoverGeminiHang !== false;
     await refreshStatus();
   } catch (err) {
     setStatus(err.message, 'err');
@@ -83,6 +84,7 @@ $('saveAndTestBtn').addEventListener('click', async () => {
         autoSubmit: $('autoSubmit').checked,
         autoAttachAiStudio: $('autoAttachAiStudio').checked,
         autoApproveGeminiMcp: $('autoApproveGeminiMcp').checked,
+        autoRecoverGeminiHang: $('autoRecoverGeminiHang').checked,
       },
     });
     await refreshStatus();

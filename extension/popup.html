@@ -74,7 +74,11 @@
         </label>
         <label class="checkbox">
           <input id="autoApproveGeminiMcp" type="checkbox" checked />
-          <span>Gemini 网页版自动确认原生 MCP「允许」+ 卡死自动恢复</span>
+          <span>Gemini 网页版自动确认原生 MCP「允许 / 始终允许」</span>
+        </label>
+        <label class="checkbox">
+          <input id="autoRecoverGeminiHang" type="checkbox" checked />
+          <span>Gemini 原生连接真卡死自动重试（仅零变化 ≥120s 才触发）</span>
         </label>
       </div>
 

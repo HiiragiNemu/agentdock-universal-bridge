@@ -16,6 +16,7 @@ const DEFAULT_CONFIG = {
   autoSubmit: true,
   autoAttachAiStudio: true,
   autoApproveGeminiMcp: true,
+  autoRecoverGeminiHang: true,
   maxAutoSteps: 0, // 0 = unlimited for long-horizon tasks (only manual stop or 5x identical stuck loop pauses)
   maxOutputChars: 16000,
 };
@@ -80,6 +81,7 @@ function sanitizeConfigForContent(cfg) {
     autoSubmit: Boolean(cfg.autoSubmit),
     autoAttachAiStudio: cfg.autoAttachAiStudio !== false,
     autoApproveGeminiMcp: cfg.autoApproveGeminiMcp !== false,
+    autoRecoverGeminiHang: cfg.autoRecoverGeminiHang !== false,
     maxAutoSteps: Number.isFinite(rawCap) && rawCap >= 0 ? Math.min(500, Math.floor(rawCap)) : 0,
     maxOutputChars: Number(cfg.maxOutputChars) || 16000,
   };
@@ -203,6 +205,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         autoSubmit: message.config?.autoSubmit !== false,
         autoAttachAiStudio: message.config?.autoAttachAiStudio !== false,
         autoApproveGeminiMcp: message.config?.autoApproveGeminiMcp !== false,
+        autoRecoverGeminiHang: message.config?.autoRecoverGeminiHang !== false,
         maxAutoSteps: (() => {
           const v = Number(message.config?.maxAutoSteps);
           return Number.isFinite(v) && v >= 0 ? Math.min(500, Math.floor(v)) : 0;
@@ -236,6 +239,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       const autoApproveGeminiMcp = Boolean(message.autoApproveGeminiMcp);
       await chrome.storage.local.set({ autoApproveGeminiMcp });
       return { ok: true, autoApproveGeminiMcp };
+    }
+
+    if (type === 'SET_AUTO_RECOVER_GEMINI') {
+      const autoRecoverGeminiHang = Boolean(message.autoRecoverGeminiHang);
+      await chrome.storage.local.set({ autoRecoverGeminiHang });
+      return { ok: true, autoRecoverGeminiHang };
     }
 
     if (type === 'SET_PENDING_GEMINI_SKILL') {
