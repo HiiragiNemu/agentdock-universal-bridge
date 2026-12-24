@@ -164,6 +164,14 @@ async function reinjectOpenTabs() {
         await chrome.scripting.executeScript({
           target: { tabId: tab.id },
           func: () => {
+            // In Chrome MV3, reloading an extension creates a brand-new isolated world so old
+            // pre-v1.5.3 timers cannot be cleared via window.__AGENTDOCK_CLEANUP__. Detect if an
+            // un-epoched legacy instance was already mounted so v1.5.3+ alerts the user to press F5 once.
+            const hadOldHost = Boolean(document.getElementById('agentdock-bridge-host'));
+            const hadEpoch = Boolean(document.documentElement.dataset.agentdockBridgeEpoch);
+            if (hadOldHost && !hadEpoch) {
+              document.documentElement.dataset.agentdockLegacyZombie = '1';
+            }
             try { window.__AGENTDOCK_CLEANUP__?.(); } catch {}
             document.getElementById('agentdock-bridge-host')?.remove();
             window.__AGENTDOCK_UNIVERSAL_BRIDGE_LOADED__ = false;

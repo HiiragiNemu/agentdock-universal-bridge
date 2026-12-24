@@ -8,11 +8,11 @@
 
 ## 推荐入口总览（架构路线）
 
-> **重要路线说明（`v1.5.2`）**：本项目**不再推荐或适配 Google 官方封闭桌面客户端 `Gemini.exe`**（见下文实测说明）。需要独立桌面窗口体验请直接使用 Chromium 官方 `--app` / PWA 模式（`Launch-Gemini-App.bat`、`Launch-AIStudio-App.bat` 或 `./scripts/launch-web-app.sh`）；需要纯原生本地 MCP 协议免确认请直接使用 **Gemini CLI** 等原生客户端。
+> **重要路线说明（`v1.5.3`）**：本项目**不再推荐或适配 Google 官方封闭桌面客户端 `Gemini.exe`**（见下文实测说明）。需要独立桌面窗口体验请直接使用 Chromium 官方 `--app` / PWA 模式（`Launch-Gemini-App.bat`、`Launch-AIStudio-App.bat` 或 `./scripts/launch-web-app.sh`）；需要纯原生本地 MCP 协议免确认请直接使用 **Gemini CLI** 等原生客户端。
 
 | 入口方案 | 是否需要扩展 | 独立桌面窗口 | 中文界面 & 全部模型（含 Neon 高 / Hydrogen 高） | 带 `https://` 链接 / 内联 Python 脚本 | 推荐程度 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Gemini + `@AgentDock 本机直连` 永久技能**（推荐平替 `Gemini.exe`） | 是（Chrome MV3） | ✅ `Launch-Gemini-App.bat` / PWA | ✅ 完整支持 | ✅ **0 弹窗 / 0 卡流** | **⭐⭐⭐⭐⭐ 主推** |
+| **Gemini + `@agentdock-本机直连` 永久技能**（推荐平替 `Gemini.exe`） | 是（Chrome MV3） | ✅ `Launch-Gemini-App.bat` / PWA | ✅ 完整支持 | ✅ **0 弹窗 / 0 卡流** | **⭐⭐⭐⭐⭐ 主推** |
 | **Google AI Studio + 自动 System Instructions 桥接** | 是（Chrome MV3） | ✅ `Launch-AIStudio-App.bat` / PWA | ✅ 完整支持（绕过 Gemini 4 `thought_signature` Bug） | ✅ **0 弹窗**（可共存 Search / URL context） | **⭐⭐⭐⭐⭐ 主推** |
 | **原生本地 MCP 客户端**（官方 Gemini CLI / Claude Code / Cursor / Antigravity） | **否** | ✅ 原生终端 / 客户端 | ✅ 原生支持 | ✅ **官方 `"trust": true` 直连本机** | **⭐⭐⭐⭐⭐ 主推** |
 | **ChatGPT 网页版** | **否** | ✅ 网页 / 官方客户端 | ✅ 100% 原样透传兼容 | ✅ 不受影响 | **⭐⭐⭐⭐ 兼容** |
@@ -21,11 +21,12 @@
 
 ---
 
-## 核心特性（`v1.5.2`）
+## 核心特性（`v1.5.3`）
 
-- **零误停 / 零刷屏 + 可靠一键重试发送（`v1.5.1` / `v1.5.2`）**：
+- **零误停 / 零刷屏 / 零旧版僵尸定时器残留（`v1.5.1` – `v1.5.3`）**：
   - 实测 Gemini 网页版在本机 AgentDock 正常执行多分钟耗时命令（如下载模型、跑脚本）期间，界面会持续显示「正在连接 Agentdock」且无新增文本。因此从 `v1.5.1` 起，**「原生连接卡死自动停止重试」默认关闭**（老版本升级时自动迁移为关闭），扩展**绝不会擅自点击停止或向对话注入「刚才连接本机 AgentDock 时 Gemini 前端卡住了…」消息**；仅在长时间无进展时于右下角悬浮窗给出温和提示与手动「🔄 停止并重试」按钮，是否中断完全交由你掌控。
-  - `v1.5.2` 同时修复了 Gemini 中文界面下点击重试后消息滞留输入框不自动发送的问题：点击停止后会真实等待停止按钮消失，再匹配中英文发送按钮（`发送消息` / `发送` / `提交` / `Send` / `mat-icon[fonticon="send"]`）并严格排除 `[Neon 高 ▾]` 等模型下拉菜单按钮，确认发出为止。
+  - `v1.5.2` 修复了 Gemini 中文界面下点击重试后消息滞留输入框不自动发送的问题：点击停止后会真实等待停止按钮消失，再匹配中英文发送按钮（`发送消息` / `发送` / `提交` / `Send` / `mat-icon[fonticon="send"]`）并严格排除 `[Neon 高 ▾]` 等模型下拉菜单按钮，确认发出为止。
+  - `v1.5.3` 彻底根治了 Chrome MV3 扩展热更新时的**跨隔离世界（Isolated World）僵尸定时器**隐患：通过共享 DOM 纪元令牌（`dataset.agentdockBridgeEpoch`）+ `chrome.runtime.id` 实时存活校验 + `agentdock-bridge-superseded` 广播，新版注入瞬间自动销毁旧隔离世界的全部定时器与监听器；且首次从 `<= v1.5.2` 热更新到已打开标签页时会明确提示按一次 `F5` 清除旧版残留。
 - **AI Studio 全场景智能兼容与自动隐藏（`v1.5.1`）**：
   - 仅在支持 System Instructions 的普通对话模型 Playground（如 `Gemini 4 Hydrogen / Neon / Helium`、`Gemini 3.x / 2.5` 等）激活悬浮窗与自动接入；
   - 在 **Deep Research / Deep Research Max**、**Antigravity 云端 Agent**、图像生成（Nano Banana / Imagen）、视频/世界模型（Genie / Omni / Veo）、音频/音乐/Live（TTS / Transcribe / Lyria / Live）、Decision / Embedding 模型、不支持 System Instructions 的模型，以及非对话页面（`/live`、`/library`、`/apps`、`/build`、`/api-keys`、`/docs`、`/usage`、`/billing`、`/settings` 等）**自动彻底隐藏 HUD 且不执行任何注入或扫描**；同时将错误横幅检查优化为 `O(1)` 尾部扫描，在 80 万+ Token 的超长研究报告页零卡顿。
@@ -38,7 +39,7 @@
 - **全平台自动识别（Windows / Linux / macOS / 远程 VPS）**：根据 AgentDock 的 `exec_command` Schema 自动切换 PowerShell（Windows）或 POSIX `sh`/`bash`/`zsh`（Linux / macOS）系统协议，禁止向 Linux 发送 PowerShell 命令或 `"runtime": "windows"`；弹窗内同时提供 **「目标宿主机系统」手动覆写**（解决 macOS 通过 SSH 隧道连远程 Linux VPS 时的歧义），并内置 `localhost` → `127.0.0.1` 自动回退（修复 Linux 下 IPv6 `::1` 未监听问题）。
 - **无上限长程自动化**：默认 `maxAutoSteps = 0`（不机械截断长程任务），仅在你主动点「紧急停止」或检测到连续 5 次完全相同调用死循环时暂停；支持扩展刷新后自动热重载已打开的 AI Studio / Gemini 标签页，不丢失长上下文对话。
 - **一键独立桌面窗口启动器**：提供 `Launch-Gemini-App.bat`、`Launch-AIStudio-App.bat` 与 `scripts/launch-web-app.sh`，调用浏览器官方 `--app` 模式生成无标签栏独立窗口，完美平替 `Gemini.exe` 且保留扩展完整能力。
-- **Gemini 永久技能一键创建（`@AgentDock 本机直连`）**：点击一次绿色按钮即可跨页全自动完成 `customize/skills` 的创建/原地更新、填入实时工具协议与保存，后续所有对话直接 `@AgentDock 本机直连` 直连 `127.0.0.1:8765`。
+- **Gemini 永久技能一键创建（`@agentdock-本机直连`）**：点击一次绿色按钮即可跨页全自动完成 `customize/skills` 的创建/原地更新、填入实时工具协议与保存，后续所有对话直接 `@agentdock-本机直连` 直连 `127.0.0.1:8765`。
 - **AI Studio 稳定性增强**：默认采用 System Instructions 稳定桥接（规避 Gemini 4 原生 Function Calling 的 `missing a thought_signature` Bug），保留 Google Search 与 `URL context` 自由开启，并在 stdout 含 URL 触发 `Enable URL Context` 提示卡时自动启用并重跑。
 - **零依赖 Google OAuth 持久化刷新兼容代理**（`gateway/google-oauth-compat.mjs`，Node.js >= 20）：若仍使用 Gemini 原生远程 MCP，可解决 Google 并发/重复刷新触发授权吊销问题（`uvwt/agentdock#272`）；提供 Windows DPAPI 与 Linux/macOS `0600` 持久密钥 + `systemd` 一键常驻脚本；**ChatGPT 及其他非 Google 客户端 100% 原样流式透传**。
 
@@ -97,14 +98,14 @@
    - **Windows**：双击根目录 **`Launch-Gemini-App.bat`**；
    - **Linux / macOS**：执行 `./scripts/launch-web-app.sh gemini`；
    - **Chrome 固定应用（PWA）**：在 Chrome 打开 `https://gemini.google.com/app` → 右上角 **`⋮ → 投放、保存和分享 → 将页面安装为应用`**，即可像桌面软件一样固定到任务栏 / Dock。
-2. **一次创建永久技能**：点击页面右下角扩展面板的绿色主按钮 **`✨ 一键创建永久技能（@AgentDock 本机直连）`**：
-   - 扩展会自动打开 `https://gemini.google.com/customize/skills` → 若已存在则原地打开更新，否则自动点击「创建 → 手动创建」→ 填入名称 **`AgentDock 本机直连`**、说明与当前宿主机对应的实时工具协议 → 自动保存并开启无上限自动执行。
-3. **日常使用**：在任意对话（中文 / 英文界面、`Neon 高` / `Hydrogen 高` / `Auto` 均可）输入 **`@AgentDock 本机直连`** 并派活即可。
+2. **一次创建永久技能**：点击页面右下角扩展面板的绿色主按钮 **`✨ 一键创建永久技能（@agentdock-本机直连）`**：
+   - 扩展会自动打开 `https://gemini.google.com/customize/skills` → 若已存在则原地打开更新，否则自动点击「创建 → 手动创建」→ 填入名称 **`AgentDock 本机直连`**（Gemini 会自动规范化保存为 `agentdock-本机直连`）、说明与当前宿主机对应的实时工具协议 → 自动保存并开启无上限自动执行。
+3. **日常使用**：在任意对话（中文 / 英文界面、`Neon 高` / `Hydrogen 高` / `Auto` 均可）输入 **`@agentdock-本机直连`** 并派活即可。
    - 浏览器扩展直连本机 `127.0.0.1:8765/mcp`，**完全绕开 Google 云端 MCP 中转**，带外部 `https://` 链接、跑 `python -c` 脚本或几十步连续任务均不会触发云端卡流与二次确认弹窗。
    - 当本机 AgentDock 升级增减工具、或你切换到另一台不同系统的主机后，再点一次 **`✨ 一键创建永久技能`** 即可原地同步更新指令。
 
 > **关于 3 种“技能（Skills）”页面的区别（避免混淆）**：
-> - **`https://gemini.google.com/customize/skills`（推荐创建）**：Gemini 网页版永久技能——使用扩展一键创建 **`@AgentDock 本机直连`** 即在此处，用于绕开云端中转与重复弹窗。
+> - **`https://gemini.google.com/customize/skills`（推荐创建）**：Gemini 网页版永久技能——使用扩展一键创建 **`@agentdock-本机直连`** 即在此处，用于绕开云端中转与重复弹窗。
 > - **`~/.agentdock/skills`（按需选用）**：本机 AgentDock 运行时内置技能库（默认已自带 5 个技能），只有当你有**高频固定本地流程**（例如专用 GPU 推理流水线、常用脚本目录）时才值得通过 `skill_manage` 沉淀成复用技能。
 > - **`chrome://skills/yourSkills`（无需创建）**：Chrome 浏览器自带侧边栏「Gemini in Chrome」的网页快捷指令（用 `/` 触发），与 `gemini.google.com` 及本机 AgentDock 无关，浏览器扩展也无法注入 `chrome://` 页面。
 
@@ -178,7 +179,7 @@
 
 实测原生 `@Agentdock`（即使已开启 `v1.4.0+` 工具注解统一为 `只读 (19) = 始终允许`）的真实边界对照如下：
 
-| 场景 / 操作类型 | 官方 `Gemini.exe`（无扩展） | Chrome / PWA + 本扩展（原生 `@Agentdock`） | Chrome / PWA + `@AgentDock 本机直连`（或 AI Studio） |
+| 场景 / 操作类型 | 官方 `Gemini.exe`（无扩展） | Chrome / PWA + 本扩展（原生 `@Agentdock`） | Chrome / PWA + `@agentdock-本机直连`（或 AI Studio） |
 | :--- | :---: | :---: | :---: |
 | 常规命令、查注册表、`file_edit` 改文件、删文件 | ✅ 0 弹窗 | ✅ 0 弹窗 | ✅ 0 弹窗 |
 | 命令 stdout 返回值里包含 `https://` 链接 | ✅ 0 弹窗（不污染后续步骤） | ✅ 0 弹窗 | ✅ 0 弹窗 |
@@ -188,7 +189,7 @@
 
 > 若仅临时在网页版使用原生 `@Agentdock`：
 > 1. 在 `https://gemini.google.com/customize/connectors?hl=en` 点击 **`+ Create custom app`**，填入公网 MCP 地址 `https://<your-agentdock-domain>/mcp` 并在 1 分钟内完成 OAuth 授权，确认权限分组设为 **`始终允许`**。
-> 2. 实测原生云端连接器在 `?hl=en` + `Auto` 模式下最稳定；`Neon` 与强制 `hl=zh-CN` 更容易出现卡流或未挂载工具，因此日常仍强烈推荐 **场景 1（`@AgentDock 本机直连` 永久技能）**。
+> 2. 实测原生云端连接器在 `?hl=en` + `Auto` 模式下最稳定；`Neon` 与强制 `hl=zh-CN` 更容易出现卡流或未挂载工具，因此日常仍强烈推荐 **场景 1（`@agentdock-本机直连` 永久技能）**。
 
 #### 防止原生远程 MCP 隔天 / 并发刷新导致掉授权（`uvwt/agentdock#272`）
 

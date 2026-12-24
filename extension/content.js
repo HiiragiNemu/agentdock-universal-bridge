@@ -6,6 +6,15 @@
   const EXT_VERSION = (() => {
     try { return chrome.runtime?.getManifest?.()?.version || ''; } catch { return ''; }
   })();
+  // Shared DOM epoch token across Chrome MV3 isolated worlds: when the extension reloads and re-injects
+  // into an open tab, any previous v1.5.3+ isolated world sees the epoch change (or lost chrome.runtime.id)
+  // and immediately kills its own setInterval / MutationObserver / listeners with zero zombie leaks.
+  const MY_EPOCH = `${EXT_VERSION || '0'}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const LEGACY_ZOMBIE_DETECTED = document.documentElement.dataset.agentdockLegacyZombie === '1';
+  document.documentElement.dataset.agentdockBridgeEpoch = MY_EPOCH;
+  try {
+    window.dispatchEvent(new CustomEvent('agentdock-bridge-superseded', { detail: { epoch: MY_EPOCH } }));
+  } catch {}
   const lifecycleAc = new AbortController();
   const PLACEHOLDER_TOOLS = new Set(['工具名', 'tool_name', 'example_tool', 'your_tool_name']);
 
@@ -21,6 +30,7 @@
     autoAttachAiStudio: true,
     autoApproveGeminiMcp: true,
     autoRecoverGeminiHang: false,
+    legacyZombieDetected: LEGACY_ZOMBIE_DETECTED,
     maxAutoSteps: 0, // 0 = unlimited for long-horizon automation
     haltReason: '', // 'manual' | 'loop' | 'cap'
     lastRealUserTurnCount: 0,
@@ -115,13 +125,49 @@
   }
   window.__AGENTDOCK_CLEANUP__ = cleanupBridgeInstance;
 
-  function markContextInvalidated() {
-    if (state.contextInvalidated) return;
+  function isBridgeAlive() {
+    if (state.contextInvalidated) return false;
+    if (document.documentElement.dataset.agentdockBridgeEpoch !== MY_EPOCH) return false;
+    try {
+      return Boolean(typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id);
+    } catch {
+      return false;
+    }
+  }
+
+  function selfDestructIfOrphaned() {
+    if (isBridgeAlive()) return false;
+    const superseded = document.documentElement.dataset.agentdockBridgeEpoch !== MY_EPOCH;
     state.contextInvalidated = true;
     state.halted = true;
-    state.statusText = '扩展刚完成更新升级，当前旧标签页通信已失效。请点下方「🔄 刷新本页」（或按 F5），刷新后会自动加载新版继续运行！';
     cleanupBridgeInstance();
-    renderHud();
+    if (!superseded) {
+      state.statusText = '扩展刚完成更新升级，当前旧标签页通信已失效。请点下方「🔄 刷新本页」（或按 F5），刷新后会自动加载新版继续运行！';
+      renderHud();
+    }
+    return true;
+  }
+
+  window.addEventListener(
+    'agentdock-bridge-superseded',
+    e => {
+      if (e?.detail?.epoch !== MY_EPOCH) {
+        selfDestructIfOrphaned();
+      }
+    },
+    { signal: lifecycleAc.signal }
+  );
+
+  function markContextInvalidated() {
+    if (state.contextInvalidated) return;
+    const superseded = document.documentElement.dataset.agentdockBridgeEpoch !== MY_EPOCH;
+    state.contextInvalidated = true;
+    state.halted = true;
+    cleanupBridgeInstance();
+    if (!superseded) {
+      state.statusText = '扩展刚完成更新升级，当前旧标签页通信已失效。请点下方「🔄 刷新本页」（或按 F5），刷新后会自动加载新版继续运行！';
+      renderHud();
+    }
   }
 
   async function sendBg(msg) {
@@ -287,23 +333,15 @@
   async function waitAndClickGeminiSend(inp = null, timeoutMs = 4500) {
     if (SITE !== 'gemini') return clickSendButton();
     const targetInp = inp || findPromptInput();
-    const initialText = String(targetInp?.value ?? targetInp?.textContent ?? '').trim();
-    const didSubmit = () => {
-      if (isModelStreaming()) return true;
-      const curInp = targetInp && targetInp.isConnected ? targetInp : findPromptInput();
-      if (!curInp) return true;
-      const cur = String(curInp.value ?? curInp.textContent ?? '').trim();
-      return initialText.length > 0 && cur.length === 0;
-    };
-
     const deadline = Date.now() + timeoutMs;
     let attempt = 0;
     while (Date.now() < deadline) {
+      if (selfDestructIfOrphaned()) return false;
       const btn = findGeminiSendButton({ allowStructural: attempt >= 3 });
       if (btn) {
+        // Click EXACTLY ONCE once an enabled non-stop Send button is ready (never double-send!)
         btn.click();
-        await sleepMs(320);
-        if (didSubmit()) return true;
+        return true;
       }
       attempt++;
       await sleepMs(160);
@@ -314,8 +352,7 @@
     if (curInp && !isModelStreaming()) {
       curInp.focus();
       curInp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
-      await sleepMs(300);
-      if (didSubmit()) return true;
+      return true;
     }
     return false;
   }
@@ -503,6 +540,7 @@
   }
 
   function scanForToolCalls(bootstrapOnly = false) {
+    if (selfDestructIfOrphaned()) return;
     if (!bootstrapOnly && !isCurrentPageEligible()) return;
     if (isModelStreaming()) {
       // Retry shortly after streaming ends even if the Stop button hides via attribute change only.
@@ -1597,7 +1635,9 @@
     return String(str || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
 
-  const GEMINI_SKILL_TITLE = 'AgentDock 本机直连';
+  // Gemini normalizes Skill names into lowercase hyphenated slugs ("AgentDock 本机直连" -> "agentdock-本机直连").
+  const GEMINI_SKILL_TITLE = 'agentdock-本机直连';
+  const normalizeSkillName = s => String(s || '').trim().toLowerCase().replace(/\s+/g, '-');
 
   function findGeminiSkillFields() {
     const scope = document.querySelector('skill-editor') || (isGeminiSkillsPage() ? document.querySelector('main, [role="dialog"]') : null);
@@ -1643,7 +1683,10 @@
       const title = (card.querySelector('.title-text, .title')?.textContent || '').trim();
       const primary = card.querySelector('button.card-primary-action');
       const aria = (primary?.getAttribute('aria-label') || '').trim();
-      if (title === GEMINI_SKILL_TITLE || aria.startsWith(`${GEMINI_SKILL_TITLE},`) || aria === GEMINI_SKILL_TITLE) {
+      const titleNorm = normalizeSkillName(title);
+      const ariaNorm = normalizeSkillName(aria.split(',')[0]);
+      const target = normalizeSkillName(GEMINI_SKILL_TITLE);
+      if (titleNorm === target || ariaNorm === target) {
         return { card, primary };
       }
     }
@@ -1680,7 +1723,7 @@
     state.mounting = true;
     state.geminiSkillCreated = false;
     state.expanded = true;
-    state.statusText = '正在全自动创建/更新 Gemini 永久技能「AgentDock 本机直连」...';
+    state.statusText = '正在全自动创建/更新 Gemini 永久技能「agentdock-本机直连」...';
     renderHud();
 
     try {
@@ -1883,12 +1926,13 @@
   }
 
   async function recoverGeminiMcpHang(isAuto = false) {
+    if (selfDestructIfOrphaned()) return false;
     if (SITE !== 'gemini' || state.busy) return false;
     if (isAuto && !state.autoRecoverGeminiHang) return false;
     if (isAuto && countTrailingGeminiRetryTurns() >= 1) {
       state.geminiRecoveryLimitHit = true;
       state.geminiStuckAlerted = true;
-      state.statusText = '检测到重试后 Gemini 原生连接仍无响应，已停止自动重发（防止刷屏）。建议改用「@AgentDock 本机直连」永久技能彻底绕开云端卡流！';
+      state.statusText = '检测到重试后 Gemini 原生连接仍无响应，已停止自动重发（防止刷屏）。建议改用「@agentdock-本机直连」永久技能彻底绕开云端卡流！';
       renderHud();
       return false;
     }
@@ -1940,6 +1984,7 @@
   }
 
   function tryAutoApproveGeminiMcp() {
+    if (selfDestructIfOrphaned()) return false;
     if (SITE !== 'gemini' || state.contextInvalidated) return false;
     // Note: Do NOT require state.autoRun, !isModelStreaming(), or !isGeminiConnectingToAgentDock()!
     // Earlier steps in the same turn can leave "正在连接 Agentdock" text inside <model-response> right above a live confirmation card.
@@ -2069,11 +2114,12 @@
   }
 
   function checkGeminiMcpHang() {
+    if (selfDestructIfOrphaned()) return;
     if (SITE !== 'gemini' || state.contextInvalidated) return;
     const streaming = isModelStreaming();
     const connectingText = isGeminiConnectingToAgentDock();
     const nativeMcpTurn = connectingText || isLatestGeminiTurnNativeMcp();
-    // Never interrupt normal Gemini chats or @AgentDock 本机直连 Skill chats while Neon/Hydrogen thinks deeply!
+    // Never interrupt normal Gemini chats or @agentdock-本机直连 Skill chats while Neon/Hydrogen thinks deeply!
     if (streaming && nativeMcpTurn) {
       const curLen = getGeminiLatestResponseTextLen();
       const curHash = getGeminiLatestActivityHash();
@@ -2184,7 +2230,9 @@
         (!aiReady || Boolean(state.lastMountError));
       const pillLabel = state.contextInvalidated
         ? '🔄 扩展已更新，请刷新本页'
-        : !state.connected
+        : state.legacyZombieDetected
+          ? '⚠️ 旧版残留运行中，请按 F5 刷新本页'
+          : !state.connected
           ? 'AgentDock 离线'
           : geminiStuck
             ? '⚠️ Gemini 原生连接卡住'
@@ -2206,14 +2254,14 @@
 
       rootEl.innerHTML = `
         <div class="pill" id="openBtn" title="打开 AgentDock 本机控制面板">
-          <span class="dot ${state.contextInvalidated ? 'err' : pausedWithWork || geminiStuck ? 'warn' : dotClass}"></span>
+          <span class="dot ${state.contextInvalidated || state.legacyZombieDetected ? 'err' : pausedWithWork || geminiStuck ? 'warn' : dotClass}"></span>
           <span>${pillLabel}</span>
-          ${state.contextInvalidated ? '<button class="pill-action" id="reloadPageBtn">🔄 刷新本页</button>' : ''}
-          ${!state.contextInvalidated && geminiStuck ? '<button class="pill-action" id="recoverGeminiBtn">🔄 停止并重试</button>' : ''}
-          ${!state.contextInvalidated && !geminiStuck && pausedWithWork ? '<button class="pill-action" id="resumeBtn">▶ 继续执行</button>' : ''}
-          ${!state.contextInvalidated && needMount ? `<button class="pill-action" id="quickMountBtn" ${state.mounting ? 'disabled' : ''}>${state.mounting ? '接入中...' : '⚡ 一键接入'}</button>` : ''}
-          ${!state.contextInvalidated && SITE === 'gemini' && geminiSkillsActive && state.hasToken && !pausedWithWork && !geminiStuck ? `<button class="pill-action" id="quickFillSkillBtn" ${state.mounting ? 'disabled' : ''}>${state.mounting ? '创建中...' : '✨ 一键创建技能'}</button>` : ''}
-          ${!state.contextInvalidated && !pausedWithWork && !geminiStuck && state.pendingQueue.length > 0 ? `<span class="count">${state.pendingQueue.length}</span>` : ''}
+          ${state.contextInvalidated || state.legacyZombieDetected ? '<button class="pill-action" id="reloadPageBtn">🔄 刷新本页</button>' : ''}
+          ${!state.contextInvalidated && !state.legacyZombieDetected && geminiStuck ? '<button class="pill-action" id="recoverGeminiBtn">🔄 停止并重试</button>' : ''}
+          ${!state.contextInvalidated && !state.legacyZombieDetected && !geminiStuck && pausedWithWork ? '<button class="pill-action" id="resumeBtn">▶ 继续执行</button>' : ''}
+          ${!state.contextInvalidated && !state.legacyZombieDetected && needMount ? `<button class="pill-action" id="quickMountBtn" ${state.mounting ? 'disabled' : ''}>${state.mounting ? '接入中...' : '⚡ 一键接入'}</button>` : ''}
+          ${!state.contextInvalidated && !state.legacyZombieDetected && SITE === 'gemini' && geminiSkillsActive && state.hasToken && !pausedWithWork && !geminiStuck ? `<button class="pill-action" id="quickFillSkillBtn" ${state.mounting ? 'disabled' : ''}>${state.mounting ? '创建中...' : '✨ 一键创建技能'}</button>` : ''}
+          ${!state.contextInvalidated && !state.legacyZombieDetected && !pausedWithWork && !geminiStuck && state.pendingQueue.length > 0 ? `<span class="count">${state.pendingQueue.length}</span>` : ''}
         </div>
       `;
       shadow.getElementById('reloadPageBtn')?.addEventListener('click', e => {
@@ -2308,10 +2356,10 @@
                  ? '⏳ 正在全自动创建永久技能...'
                  : isGeminiSkillsPage()
                    ? `✨ 一键自动创建/更新永久技能（${state.selectedToolCount || state.toolCount} 工具）`
-                   : `✨ 一键创建永久技能（@AgentDock 本机直连 · 一次永久生效）`
+                   : `✨ 一键创建永久技能（@agentdock-本机直连 · 一次永久生效）`
              }
            </button>
-           ${state.geminiSkillCreated ? '<button class="primary full-btn" id="goGeminiChatBtn">🚀 立即去 Gemini 对话使用 @AgentDock 本机直连</button>' : ''}
+           ${state.geminiSkillCreated ? '<button class="primary full-btn" id="goGeminiChatBtn">🚀 立即去 Gemini 对话使用 @agentdock-本机直连</button>' : ''}
            ${state.geminiStuckAlerted ? '<button class="danger full-btn" id="recoverGeminiPanelBtn">🔄 停止卡住的「正在连接 Agentdock」并重试</button>' : ''}
            <label class="toggle">
              <input type="checkbox" id="autoApproveGeminiChk" ${state.autoApproveGeminiMcp ? 'checked' : ''} />
@@ -2346,6 +2394,7 @@
         <div class="status">${esc(state.statusText)}</div>
         ${uiHealthLine}
         ${state.contextInvalidated ? '<button class="primary full-btn" id="reloadPanelBtn">🔄 刷新本页以加载新版扩展</button>' : ''}
+        ${!state.contextInvalidated && state.legacyZombieDetected ? '<div class="pending-card" style="border-color:#f8514988;color:#ffa198;"><strong>⚠️ 检测到本标签页仍残留旧版扩展定时脚本</strong><div style="font-size:11px;line-height:1.45;color:#e6edf3;">Chrome 刷新扩展不会停止旧版在已打开标签页里创建的后台定时器（可能导致旧版继续自动停止/发重试）。请点击下方按钮或按一次 F5 彻底清除，以后升级将全自动静默回收。</div><button class="danger full-btn" id="reloadPanelBtn">🔄 立即刷新本页彻底清除旧版残留</button></div>' : ''}
         ${warnBanner}
         ${aiStudioMountBlock}
         ${geminiLongRunBlock}
@@ -2592,7 +2641,7 @@
     let lastEligibleState = isCurrentPageEligible();
     state.lastObservedModel = getAiStudioSelectedModelText();
     state.watcherTimerId = setInterval(() => {
-      if (state.contextInvalidated) return;
+      if (selfDestructIfOrphaned()) return;
       const urlChanged = location.href !== state.lastObservedUrl;
       const curModel = getAiStudioSelectedModelText();
       const modelChanged = Boolean(curModel && curModel !== state.lastObservedModel);
@@ -2684,7 +2733,7 @@
     // Gemini Web real-time watcher: SPA route changes, Skill editor toggle, native MCP "Allow" auto-approve, hang watchdog & long-horizon heartbeat
     let lastSkillEditorState = false;
     state.watcherTimerId = setInterval(() => {
-      if (state.contextInvalidated) return;
+      if (selfDestructIfOrphaned()) return;
       if (location.href !== state.lastObservedUrl) {
         state.lastObservedUrl = location.href;
         state.autoSteps = 0;
@@ -2733,6 +2782,7 @@
 
   let lastEligCheckAt = 0;
   const observer = new MutationObserver(() => {
+    if (selfDestructIfOrphaned()) return;
     const now = Date.now();
     if (now - lastEligCheckAt >= 300) {
       lastEligCheckAt = now;

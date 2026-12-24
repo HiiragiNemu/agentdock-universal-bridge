@@ -176,7 +176,7 @@ export class AgentDockMcpClient {
       params: {
         protocolVersion: MCP_PROTOCOL_VERSION,
         capabilities: {},
-        clientInfo: { name: 'agentdock-universal-bridge', version: '1.5.2' },
+        clientInfo: { name: 'agentdock-universal-bridge', version: '1.5.3' },
       },
     });
     // Send notifications/initialized (best effort)
