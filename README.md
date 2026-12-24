@@ -8,7 +8,7 @@
 
 ## 推荐入口总览（架构路线）
 
-> **重要路线说明（`v1.5.0`）**：本项目**不再推荐或适配 Google 官方封闭桌面客户端 `Gemini.exe`**（见下文实测说明）。需要独立桌面窗口体验请直接使用 Chromium 官方 `--app` / PWA 模式（`Launch-Gemini-App.bat`、`Launch-AIStudio-App.bat` 或 `./scripts/launch-web-app.sh`）；需要纯原生本地 MCP 协议免确认请直接使用 **Gemini CLI** 等原生客户端。
+> **重要路线说明（`v1.5.1`）**：本项目**不再推荐或适配 Google 官方封闭桌面客户端 `Gemini.exe`**（见下文实测说明）。需要独立桌面窗口体验请直接使用 Chromium 官方 `--app` / PWA 模式（`Launch-Gemini-App.bat`、`Launch-AIStudio-App.bat` 或 `./scripts/launch-web-app.sh`）；需要纯原生本地 MCP 协议免确认请直接使用 **Gemini CLI** 等原生客户端。
 
 | 入口方案 | 是否需要扩展 | 独立桌面窗口 | 中文界面 & 全部模型（含 Neon 高 / Hydrogen 高） | 带 `https://` 链接 / 内联 Python 脚本 | 推荐程度 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -21,14 +21,18 @@
 
 ---
 
-## 核心特性（`v1.5.0`）
+## 核心特性（`v1.5.1`）
 
+- **零误停 / 零刷屏设计（`v1.5.1` 默认关闭自动停止重发）**：
+  - 实测 Gemini 网页版在本机 AgentDock 正常执行多分钟耗时命令（如下载模型、跑脚本）期间，界面会持续显示「正在连接 Agentdock」且无新增文本。因此从 `v1.5.1` 起，**「原生连接卡死自动停止重试」默认关闭**（老版本升级时自动迁移为关闭），扩展**绝不会擅自点击停止或向对话注入「刚才连接本机 AgentDock 时 Gemini 前端卡住了…」消息**；仅在长时间无进展时于右下角悬浮窗给出温和提示与手动「🔄 停止并重试」按钮，是否中断完全交由你掌控。
+- **AI Studio 全场景智能兼容与自动隐藏（`v1.5.1`）**：
+  - 仅在支持 System Instructions 的普通对话模型 Playground（如 `Gemini 4 Hydrogen / Neon / Helium`、`Gemini 3.x / 2.5` 等）激活悬浮窗与自动接入；
+  - 在 **Deep Research / Deep Research Max**、**Antigravity 云端 Agent**、图像生成（Nano Banana / Imagen）、视频/世界模型（Genie / Omni / Veo）、音频/音乐/Live（TTS / Transcribe / Lyria / Live）、Decision / Embedding 模型、不支持 System Instructions 的模型，以及非对话页面（`/live`、`/library`、`/apps`、`/build`、`/api-keys`、`/docs`、`/usage`、`/billing`、`/settings` 等）**自动彻底隐藏 HUD 且不执行任何注入或扫描**；同时将错误横幅检查优化为 `O(1)` 尾部扫描，在 80 万+ Token 的超长研究报告页零卡顿。
+- **无限流式命令防卡死保护（`v1.5.1`）**：
+  - Service Worker 层内置 `guardInfiniteSyncCommand`：当模型误在 `execution_mode: "sync"` 下执行永不退出的监听命令（如 `Get-Content ... -Wait`、`tail -f`、`ping -t`、`docker logs -f`、`journalctl -f`、`watch`）时，自动改写为限时快照 `execution_mode: "auto"`（`yield_time_ms: 4000`），4 秒内返回实时日志快照而不挂死整条会话。
 - **抗前端 DOM 改版设计（3 层语义 + 结构自适配，协议层 0 DOM 依赖）**：
   - **MCP 传输层 / OAuth 网关 / 原生客户端（Gemini CLI、Claude Code、Cursor、ChatGPT）**：**0% DOM 依赖**，完全走标准 HTTP / JSON-RPC 2.0 / OAuth 2.1，任何网页改版都不会影响。
   - **浏览器扩展 UI 适配层（`extension/content.js`）**：采用 **3 层容错发现**——① 站点精确选择器 → ② 标准 WAI-ARIA 语义属性（中英文 `role="textbox"` / `aria-label`）→ ③ **纯结构启发式回退**（底部视口最大输入框、相邻提交按钮 + 键盘 `Enter`/`Ctrl+Enter`、标准 HTML `pre code` JSON 工具名校验、`[拒绝 + 允许]` 按钮语义配对）——即便 Google 整体重命名 `input-area-v2` / `gem-icon-button` / `remy-confirmation-card-v2` / `code-block` 等自定义标签仍可正常工作；极端改版无法定位输入框时也会优雅降级到剪贴板并给出明确提示，绝不静默卡死。
-- **智能防误杀看门狗（`v1.5.0` 修复长思考被 50s 误停问题）**：
-  - 将「自动点允许」与「原生连接真卡死自动重试」彻底拆分为独立开关；
-  - 实时追踪最新 `<model-response>` 的完整活跃文本与思考状态指纹（如 `Setting up local model file directories` 或 `立即回答` 按钮），**只要思考文案或内容仍在推进就立即重置计时**，仅在完全零变化 ≥120s（思考阶段 ≥180s）且满足冷却与防连发熔断（最多 2 次）时才会触发重试，绝不再误杀正常的长命令与深度思考。
 
 - **全平台自动识别（Windows / Linux / macOS / 远程 VPS）**：根据 AgentDock 的 `exec_command` Schema 自动切换 PowerShell（Windows）或 POSIX `sh`/`bash`/`zsh`（Linux / macOS）系统协议，禁止向 Linux 发送 PowerShell 命令或 `"runtime": "windows"`；弹窗内同时提供 **「目标宿主机系统」手动覆写**（解决 macOS 通过 SSH 隧道连远程 Linux VPS 时的歧义），并内置 `localhost` → `127.0.0.1` 自动回退（修复 Linux 下 IPv6 `::1` 未监听问题）。
 - **无上限长程自动化**：默认 `maxAutoSteps = 0`（不机械截断长程任务），仅在你主动点「紧急停止」或检测到连续 5 次完全相同调用死循环时暂停；支持扩展刷新后自动热重载已打开的 AI Studio / Gemini 标签页，不丢失长上下文对话。
@@ -98,6 +102,11 @@
    - 浏览器扩展直连本机 `127.0.0.1:8765/mcp`，**完全绕开 Google 云端 MCP 中转**，带外部 `https://` 链接、跑 `python -c` 脚本或几十步连续任务均不会触发云端卡流与二次确认弹窗。
    - 当本机 AgentDock 升级增减工具、或你切换到另一台不同系统的主机后，再点一次 **`✨ 一键创建永久技能`** 即可原地同步更新指令。
 
+> **关于 3 种“技能（Skills）”页面的区别（避免混淆）**：
+> - **`https://gemini.google.com/customize/skills`（推荐创建）**：Gemini 网页版永久技能——使用扩展一键创建 **`@AgentDock 本机直连`** 即在此处，用于绕开云端中转与重复弹窗。
+> - **`~/.agentdock/skills`（按需选用）**：本机 AgentDock 运行时内置技能库（默认已自带 5 个技能），只有当你有**高频固定本地流程**（例如专用 GPU 推理流水线、常用脚本目录）时才值得通过 `skill_manage` 沉淀成复用技能。
+> - **`chrome://skills/yourSkills`（无需创建）**：Chrome 浏览器自带侧边栏「Gemini in Chrome」的网页快捷指令（用 `/` 触发），与 `gemini.google.com` 及本机 AgentDock 无关，浏览器扩展也无法注入 `chrome://` 页面。
+
 ---
 
 ### 场景 2：Google AI Studio 操控本机（长程工程任务首选）
@@ -109,6 +118,7 @@
    - 打开空白新对话时，扩展自动关闭易在 Gemini 4 上触发 `missing a thought_signature` 的原生 `Function calling` 开关 → 自动打开 `URL context`（并保留 Google Search 自由切换）→ 自动写入对应宿主操作系统（Windows / Linux / macOS）的 `[AgentDock Local ... Bridge]` 协议并开启无上限自动执行。
    - 看到右下角变绿显示 **`🟢 AgentDock 已就绪 (XX)`** 后，直接用自然语言提问即可；若命令输出包含 URL 导致页面弹出 `Enable URL Context` 卡片，扩展会自动启用并重跑。
    - 若打开的是旧对话且尚未接入，点右上角 **`+`** 新建空白对话，或点右下角 **`⚡ 一键接入`**。
+   - **非对话模型与管理页自动静默隐藏**：切换到 Deep Research / Antigravity 云端 Agent / 图像·视频·音频·Live 生成模型或 `/live`、`/library`、`/apps`、`/api-keys`、`/docs` 等页面时，扩展会自动隐藏悬浮窗且零干预，不影响日常研究或开发。
 3. **原生 Function Calling 兼容模式（仅 Gemini 3.x 备用）**：扩展仍保留 `🧩 复制函数 JSON` 与 `ms-function-call-chunk` 回填能力；Gemini 4 系列因前端仅对 `models/gemini-3*` 注入兼容 `thought_signature`，请坚持使用默认 `System Instructions` 模式。
 
 ---

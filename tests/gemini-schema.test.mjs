@@ -6,6 +6,8 @@ import {
   sanitizeMcpToolsList,
   annotateToolsList,
   detectHostOsFromTools,
+  classifyAiStudioTarget,
+  guardInfiniteSyncCommand,
   buildUniversalSystemPrompt,
   coerceArgumentsForMcp,
   extractToolCallsFromText,
@@ -241,4 +243,130 @@ test('annotateToolsList supports trusted, accurate, and off modes', () => {
     assert.equal(t.annotations.idempotentHint, true);
     assert.equal(t.annotations.openWorldHint, false);
   }
+});
+
+test('classifyAiStudioTarget hides HUD on Deep Research, cloud agents, media/live models, and non-Playground routes', () => {
+  // Normal chat Playground models stay eligible
+  assert.deepEqual(
+    classifyAiStudioTarget({
+      pathname: '/prompts/new_chat',
+      modelId: 'gemini-4-hydrogen-preview',
+      modelTitle: 'Gemini 4 Hydrogen Preview',
+      promptPlaceholder: 'Start typing a prompt to see what our models can do',
+    }),
+    { eligible: true, category: 'chat' }
+  );
+  assert.deepEqual(
+    classifyAiStudioTarget({
+      pathname: '/app/prompts/1abcDEF',
+      modelId: 'gemini-4-neon',
+      modelTitle: 'Gemini 4 Neon',
+    }),
+    { eligible: true, category: 'chat' }
+  );
+
+  // Deep Research (model ID, URL query, disabled System instructions, or agents placeholder) -> excluded
+  assert.equal(
+    classifyAiStudioTarget({
+      pathname: '/prompts/1xyz',
+      modelId: 'deep-research-max-preview-04-2026',
+      modelTitle: 'Deep Research Max Preview (Apr-21-2026)',
+      sysCardDisabled: true,
+      sysCardText: 'System instructions Not supported for this model',
+      promptPlaceholder: 'Start typing a prompt to see what our agents can do',
+    }).eligible,
+    false
+  );
+  assert.equal(
+    classifyAiStudioTarget({
+      pathname: '/prompts/new_chat',
+      search: '?model=deep-research-preview-04-2026',
+    }).category,
+    'deep-research'
+  );
+  // Even when Run settings right drawer is collapsed, the Agents placeholder excludes Deep Research / Antigravity
+  assert.equal(
+    classifyAiStudioTarget({
+      pathname: '/prompts/1xyz',
+      promptPlaceholder: 'Start typing a prompt to see what our agents can do',
+    }).category,
+    'cloud-agent'
+  );
+
+  // Cloud agents, image/video/world, audio/music/live, decision/embedding -> excluded
+  for (const [modelId, expectedCat] of [
+    ['antigravity-preview-09-2026', 'cloud-agent'],
+    ['nano-banana-2', 'image-gen'],
+    ['gemini-2.5-flash-image-preview', 'image-gen'],
+    ['imagen-4.0-generate-001', 'image-gen'],
+    ['genie-4', 'video-world'],
+    ['gemini-omni-1.2-flash', 'video-world'],
+    ['veo-3.1-generate-preview', 'video-world'],
+    ['gemini-2.5-flash-preview-tts', 'audio-music-live'],
+    ['gemini-transcribe-live-1', 'audio-music-live'],
+    ['gemini-live-1', 'audio-music-live'],
+    ['lyria-3-pro', 'audio-music-live'],
+    ['gemini-decision-1', 'specialized'],
+    ['gemini-embedding-2', 'specialized'],
+    ['robotics-er-1.5-streaming', 'specialized'],
+  ]) {
+    const res = classifyAiStudioTarget({ pathname: '/prompts/new_chat', modelId });
+    assert.equal(res.eligible, false, `Expected ${modelId} to be excluded`);
+    assert.equal(res.category, expectedCat, `Unexpected category for ${modelId}`);
+  }
+
+  // Model with disabled System instructions (e.g. legacy Gemma variant) -> excluded
+  assert.equal(
+    classifyAiStudioTarget({
+      pathname: '/prompts/new_chat',
+      modelId: 'gemma-3-27b-it',
+      sysCardDisabled: true,
+      sysCardText: 'Not supported for this model',
+    }).category,
+    'system-instructions-unsupported'
+  );
+
+  // Non-Playground AI Studio routes -> excluded
+  for (const p of ['/live', '/app/live', '/library', '/apps', '/build', '/api-keys', '/docs', '/usage', '/billing', '/spend', '/logs', '/settings', '/tuning', '/prompts/history']) {
+    const res = classifyAiStudioTarget({ pathname: p, modelId: 'gemini-4-hydrogen' });
+    assert.equal(res.eligible, false, `Expected route ${p} to be excluded`);
+    assert.equal(res.category, 'non-playground');
+  }
+});
+
+test('guardInfiniteSyncCommand converts infinite log-follow commands in sync mode to bounded auto mode', () => {
+  for (const cmd of [
+    'Get-Content D:\\logs\\app.log -Tail 10 -Wait',
+    'powershell -NoProfile -Command "Get-Content app.log -Wait"',
+    'tail -f /var/log/syslog',
+    'tail -n 50 -F /var/log/syslog',
+    'ping -t 1.1.1.1',
+    'docker logs -f my-container',
+    'journalctl -u agentdock -f',
+    'kubectl logs pod/web --follow',
+    'watch -n 2 nvidia-smi',
+  ]) {
+    const guarded = guardInfiniteSyncCommand('exec_command', { cmd, execution_mode: 'sync' });
+    assert.equal(guarded.execution_mode, 'auto', `Expected auto mode for: ${cmd}`);
+    assert.equal(guarded.yield_time_ms, 4000);
+    // Omitted execution_mode defaults to sync and is also guarded
+    const guardedDefault = guardInfiniteSyncCommand('exec_command', { cmd });
+    assert.equal(guardedDefault.execution_mode, 'auto');
+  }
+
+  // Safe bounded commands and async/auto modes stay untouched
+  const safe1 = guardInfiniteSyncCommand('exec_command', {
+    cmd: 'Get-Content D:\\logs\\app.log -Tail 20',
+    execution_mode: 'sync',
+  });
+  assert.equal(safe1.execution_mode, 'sync');
+
+  const safeAsync = guardInfiniteSyncCommand('exec_command', {
+    cmd: 'tail -f /var/log/syslog',
+    execution_mode: 'async',
+  });
+  assert.equal(safeAsync.execution_mode, 'async');
+
+  const otherTool = guardInfiniteSyncCommand('read_file', { path: 'tail -f.txt' });
+  assert.deepEqual(otherTool, { path: 'tail -f.txt' });
 });

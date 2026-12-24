@@ -3,6 +3,10 @@
   window.__AGENTDOCK_UNIVERSAL_BRIDGE_LOADED__ = true;
 
   const SITE = location.hostname.includes('aistudio.google.com') ? 'aistudio' : 'gemini';
+  const EXT_VERSION = (() => {
+    try { return chrome.runtime?.getManifest?.()?.version || ''; } catch { return ''; }
+  })();
+  const lifecycleAc = new AbortController();
   const PLACEHOLDER_TOOLS = new Set(['工具名', 'tool_name', 'example_tool', 'your_tool_name']);
 
   const state = {
@@ -16,7 +20,7 @@
     autoSubmit: true,
     autoAttachAiStudio: true,
     autoApproveGeminiMcp: true,
-    autoRecoverGeminiHang: true,
+    autoRecoverGeminiHang: false,
     maxAutoSteps: 0, // 0 = unlimited for long-horizon automation
     haltReason: '', // 'manual' | 'loop' | 'cap'
     lastRealUserTurnCount: 0,
@@ -81,6 +85,10 @@
     return (hash >>> 0).toString(16).padStart(8, '0');
   }
 
+  let debounceTimer = null;
+  let bootstrapTimer = null;
+  let storageChangeListener = null;
+
   function cleanupBridgeInstance() {
     if (state.watcherTimerId) {
       clearInterval(state.watcherTimerId);
@@ -89,6 +97,19 @@
     if (state.streamRetryTimer) {
       clearTimeout(state.streamRetryTimer);
       state.streamRetryTimer = null;
+    }
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+      debounceTimer = null;
+    }
+    if (bootstrapTimer) {
+      clearTimeout(bootstrapTimer);
+      bootstrapTimer = null;
+    }
+    try { lifecycleAc.abort(); } catch {}
+    if (storageChangeListener) {
+      try { chrome.storage?.onChanged?.removeListener?.(storageChangeListener); } catch {}
+      storageChangeListener = null;
     }
     try { observer.disconnect(); } catch {}
   }
@@ -136,7 +157,7 @@
       // Every active Function Call card in edit mode renders `<button aria-label="Stop editing">` (`[✓]`),
       // and code blocks render `aria-label="Stop preview"`, which would falsely report streaming forever!
       const exactStop = document.querySelector(
-        'ms-run-button button[aria-label="Stop" i], button[aria-label="Stop generating" i], button[aria-label="停止生成"]'
+        'ms-run-button button[aria-label="Stop" i], ms-run-button button[aria-label="停止"], button[aria-label="Stop generating" i], button[aria-label="停止生成"]'
       );
       if (exactStop && isVisible(exactStop) && !exactStop.disabled) return true;
       const spinEl = document.querySelector('ms-run-button .spin');
@@ -224,8 +245,10 @@
   function findPromptInput() {
     if (SITE === 'aistudio') {
       const selectors = [
+        'textarea[formcontrolname="promptText"]',
         'ms-prompt-box textarea',
         'ms-autosize-textarea textarea',
+        'textarea[aria-label*="Enter a prompt" i]',
         'textarea[aria-label*="Type something" i]',
         'textarea[aria-label*="prompt" i]',
         'textarea[placeholder*="Start typing" i]',
@@ -420,6 +443,7 @@
   }
 
   function scanForToolCalls(bootstrapOnly = false) {
+    if (!bootstrapOnly && !isCurrentPageEligible()) return;
     if (isModelStreaming()) {
       // Retry shortly after streaming ends even if the Stop button hides via attribute change only.
       if (!bootstrapOnly && !state.streamRetryTimer) {
@@ -877,7 +901,7 @@
       const isRerun = /rerun|重新运行/i.test(btn.getAttribute('aria-label') || '');
       handleGenuineUserSend({ allowEmpty: isRerun });
     },
-    true
+    { capture: true, signal: lifecycleAc.signal }
   );
   document.addEventListener(
     'keydown',
@@ -888,7 +912,7 @@
       if (!inp || !(e.target === inp || inp.contains(e.target))) return;
       handleGenuineUserSend();
     },
-    true
+    { capture: true, signal: lifecycleAc.signal }
   );
 
   async function refreshContentState() {
@@ -899,7 +923,7 @@
       state.autoSubmit = res.config?.autoSubmit !== false;
       state.autoAttachAiStudio = res.config?.autoAttachAiStudio !== false;
       state.autoApproveGeminiMcp = res.config?.autoApproveGeminiMcp !== false;
-      state.autoRecoverGeminiHang = res.config?.autoRecoverGeminiHang !== false;
+      state.autoRecoverGeminiHang = Boolean(res.config?.autoRecoverGeminiHang);
       const rawCap = Number(res.config?.maxAutoSteps);
       state.maxAutoSteps = Number.isFinite(rawCap) && rawCap >= 0 ? Math.floor(rawCap) : 0;
       state.toolCount = res.toolCount || 0;
@@ -940,14 +964,18 @@
 
   // Matches all OS variants: [AgentDock Local Windows|Linux|macOS Bridge]
   const AI_STUDIO_BRIDGE_MARKER = '[AgentDock Local ';
+  const AI_STUDIO_NON_PLAYGROUND_PATH_RE =
+    /^\/(?:app\/)?(?:live|library|apps|build|api-keys|apikey|docs|documentation|usage|billing|spend|logs|datasets|rate-limit|projects|files|storage|settings|plan_information|tuning|tuned|prompts\/history)(?:\/|$)/i;
+  const GEMINI_NON_BRIDGE_PATH_RE =
+    /^\/(?:u\/\d+\/)?(?:share|scheduled|saved-info|faq|updates|policies|about|customize\/connectors)(?:\/|$)/i;
 
   function getAiStudioToolControls() {
     return {
       sysCardBtn: document.querySelector(
-        'button.system-instructions-card, button[aria-label="System instructions"], button[aria-label*="系统指令"]'
+        'button.system-instructions-card, button[data-test-system-instructions-card], ms-system-instructions-panel button, button[aria-label="System instructions"], button[aria-label*="系统指令"]'
       ),
       fnSwitch: document.querySelector(
-        'button[role="switch"][aria-label="Function calling"], ms-run-settings-slide-toggle[toggleclass="function-calling-toggle"] button[role="switch"]'
+        'ms-run-settings-slide-toggle[toggleclass="function-calling-toggle"] button[role="switch"], button[role="switch"][aria-label="Function calling"], button[role="switch"][aria-label*="函数调用"]'
       ),
       editBtn: document.querySelector(
         'button.edit-function-declarations-button, button[aria-label="Edit function declarations"]'
@@ -969,6 +997,74 @@
         document.querySelector('button[aria-label="Remove Code execution"]'),
       ].filter(Boolean),
     };
+  }
+
+  function getAiStudioModelMeta() {
+    const modelNameEl = document.querySelector('ms-model-selector [data-test-id="model-name"]');
+    const modelTitleEl = document.querySelector('ms-model-selector .model-card-body .title, ms-model-selector .title, ms-model-selector');
+    return {
+      modelId: (modelNameEl?.textContent || '').replace(/\s+/g, ' ').trim(),
+      modelTitle: (modelTitleEl?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 140),
+    };
+  }
+
+  function getAiStudioEligibility() {
+    if (SITE !== 'aistudio') return { eligible: true, category: 'gemini' };
+    if (AI_STUDIO_NON_PLAYGROUND_PATH_RE.test(location.pathname || '/')) {
+      return { eligible: false, category: 'non-playground' };
+    }
+
+    let urlModel = '';
+    try {
+      urlModel = new URLSearchParams(location.search || '').get('model') || '';
+    } catch {}
+    const { modelId, modelTitle } = getAiStudioModelMeta();
+    const combinedModel = `${modelId} ${urlModel} ${modelTitle}`.toLowerCase();
+
+    if (/\bdeep[-_\s]?research\b/i.test(combinedModel)) {
+      return { eligible: false, category: 'deep-research' };
+    }
+    if (/\bantigravity[-_\s]?(?:preview|agent)\b/i.test(combinedModel)) {
+      return { eligible: false, category: 'cloud-agent' };
+    }
+    if (/\bnano[-_\s]?banana\b|(?:^|[-_\s])image(?:s|n)?(?:\b|[-_\d])|\bimagen\b/i.test(combinedModel)) {
+      return { eligible: false, category: 'image-gen' };
+    }
+    if (/\bgenie(?:[-_\s]?\d|\b)|\bgemini[-_\s]?omni\b|\bveo(?:[-_\s]?\d|\b)/i.test(combinedModel)) {
+      return { eligible: false, category: 'video-world' };
+    }
+    if (/(?:^|[-_\s])tts(?:\b|[-_\d])|\btranscribe\b|(?:^|[-_\s])live(?:\b|[-_\d])|\blyria\b/i.test(combinedModel)) {
+      return { eligible: false, category: 'audio-music-live' };
+    }
+    if (/\bgemini[-_\s]?decision\b|\bembedding\b|\brobotics[-_\s]?er[^\n]*streaming\b/i.test(combinedModel)) {
+      return { eligible: false, category: 'specialized' };
+    }
+
+    const promptInp = document.querySelector('textarea[formcontrolname="promptText"], ms-prompt-box textarea, footer textarea');
+    const ph = promptInp?.getAttribute('placeholder') || '';
+    if (/what our agents can do/i.test(ph)) {
+      return { eligible: false, category: 'cloud-agent' };
+    }
+
+    const { sysCardBtn } = getAiStudioToolControls();
+    if (sysCardBtn && !isAiStudioNativeFcOn()) {
+      const sysDisabled =
+        Boolean(sysCardBtn.disabled) ||
+        sysCardBtn.hasAttribute('disabled') ||
+        sysCardBtn.getAttribute('aria-disabled') === 'true' ||
+        /not supported for this model|不支持此模型|不适用于此模型/i.test(sysCardBtn.textContent || '');
+      if (sysDisabled) {
+        return { eligible: false, category: 'system-instructions-unsupported' };
+      }
+    }
+
+    return { eligible: true, category: 'chat' };
+  }
+
+  function isCurrentPageEligible() {
+    if (SITE === 'aistudio') return getAiStudioEligibility().eligible;
+    if (GEMINI_NON_BRIDGE_PATH_RE.test(location.pathname || '/')) return false;
+    return true;
   }
 
   function isAiStudioNativeFcOn() {
@@ -1004,7 +1100,11 @@
     if (SITE !== 'aistudio') return false;
     const hasTurns = Boolean(document.querySelector('ms-chat-turn, [data-turn-role="Model"], [data-turn-role="User"]'));
     if (hasTurns) return false;
-    return /\/prompts\/new_chat\b/i.test(location.pathname) || location.pathname === '/' || location.pathname === '/prompts';
+    return (
+      /\/prompts\/new_chat\b/i.test(location.pathname) ||
+      /^\/(?:app\/?)?$/i.test(location.pathname) ||
+      /^\/(?:app\/)?prompts\/?$/i.test(location.pathname)
+    );
   }
 
   function findCodeEditorTextarea(dialog) {
@@ -1118,6 +1218,12 @@
 
   async function mountAiStudioTools({ enableAutoRun = true, isAuto = false } = {}) {
     if (SITE !== 'aistudio' || state.mounting) return false;
+    const elig = getAiStudioEligibility();
+    if (!elig.eligible) {
+      state.lastMountError = '';
+      renderHud();
+      return false;
+    }
     state.mounting = true;
     state.statusText = isAuto
       ? '正在自动接入 AI Studio（System Instructions 稳定桥接）...'
@@ -1131,13 +1237,19 @@
       // If Run settings right panel is collapsed on narrow screens, try opening it first
       if (!ctrls.sysCardBtn && !findAiStudioSystemTextarea()) {
         const openSettingsBtn = document.querySelector(
-          'button[aria-label*="Toggle run settings" i], button[aria-label*="Run settings" i]'
+          'button[aria-label*="Toggle run settings" i], button[aria-label*="Run settings" i], button[aria-label*="运行设置"], button[data-test-toggle-run-settings]'
         );
         if (openSettingsBtn && isVisible(openSettingsBtn)) {
           openSettingsBtn.click();
           await sleepMs(350);
           ctrls = getAiStudioToolControls();
         }
+      }
+
+      // Re-check eligibility after expanding Run settings (e.g. Deep Research disabled System instructions card)
+      if (!getAiStudioEligibility().eligible) {
+        state.lastMountError = '';
+        return false;
       }
 
       // 1. Turn OFF native Function calling if currently enabled!
@@ -1305,6 +1417,10 @@
     if (SITE !== 'aistudio') return;
     if (!state.autoAttachAiStudio || !state.connected || !state.hasToken || state.toolCount === 0) return;
     if (state.mounting || state.busy) return;
+    if (!getAiStudioEligibility().eligible) return;
+    // Wait for <ms-model-selector> text hydration if the selector element exists in DOM
+    const modelSelEl = document.querySelector('ms-model-selector');
+    if (modelSelEl && !(modelSelEl.textContent || '').trim()) return;
     if (isAiStudioBridgeReady()) {
       state.aiStudioBridgeMode = 'system';
       state.aiStudioFnActive = true;
@@ -1731,10 +1847,11 @@
 
   async function recoverGeminiMcpHang(isAuto = false) {
     if (SITE !== 'gemini' || state.busy) return false;
-    if (isAuto && countTrailingGeminiRetryTurns() >= 2) {
+    if (isAuto && !state.autoRecoverGeminiHang) return false;
+    if (isAuto && countTrailingGeminiRetryTurns() >= 1) {
       state.geminiRecoveryLimitHit = true;
       state.geminiStuckAlerted = true;
-      state.statusText = '检测到连续 2 次重试后 Gemini 原生连接仍无响应，已停止自动重发（防止刷屏）。建议改用「@AgentDock 本机直连」永久技能彻底绕开云端卡流！';
+      state.statusText = '检测到重试后 Gemini 原生连接仍无响应，已停止自动重发（防止刷屏）。建议改用「@AgentDock 本机直连」永久技能彻底绕开云端卡流！';
       renderHud();
       return false;
     }
@@ -1756,7 +1873,7 @@
         await sleepMs(300);
         clickSendButton();
         state.statusText = isAuto
-          ? `已自动恢复静默卡住的 Gemini 原生连接（第 ${state.geminiStuckRecoveryCount}/2 次），继续执行中...`
+          ? '已自动恢复静默卡住的 Gemini 原生连接（单次保护），继续执行中...'
           : '已手动停止并发送重试指令，继续执行中...';
       } else {
         await navigator.clipboard.writeText(GEMINI_RETRY_PROMPT).catch(() => {});
@@ -1949,28 +2066,30 @@
         state.geminiConnectingSince = Date.now();
       }
       const elapsed = Date.now() - state.geminiConnectingSince;
-      // Respect active thinking ("立即回答") and legitimate 60-110s local commands:
-      // - Frozen on "正在连接 Agentdock" with zero DOM/text change & no Answer-now: alert 90s, auto-recover 120s
-      // - Active thinking ("立即回答" visible) or empty custom_mcp__ turn: alert 150s, auto-recover 180s
-      const alertMs = connectingText && !answerNowVisible ? 90000 : 150000;
-      const recoverMs = connectingText && !answerNowVisible ? 120000 : 180000;
-      const cooldownOk = Date.now() - state.lastGeminiRecoverAt >= 120000;
+      // Passive HUD alert only by default (`autoRecoverGeminiHang === false`):
+      // Gemini displays "正在连接 Agentdock" throughout legitimate multi-minute local commands,
+      // so we NEVER auto-stop or inject retry prompts unless the user explicitly opts in.
+      const alertMs = connectingText && !answerNowVisible ? 120000 : 180000;
+      const recoverMs = 180000;
+      const cooldownOk = Date.now() - state.lastGeminiRecoverAt >= 180000;
       if (elapsed >= alertMs && !state.geminiStuckAlerted) {
         state.geminiStuckAlerted = true;
         const sec = Math.round(elapsed / 1000);
         state.statusText = connectingText
-          ? `提示：Gemini 原生「正在连接 Agentdock」已完全静默 ${sec} 秒。可点「🔄 停止并重试」，或在「@AgentDock 本机直连」技能下彻底绕开云端卡流。`
-          : `提示：Gemini 原生 @Agentdock 已空转无变化 ${sec} 秒。可点「🔄 停止并重试」手动恢复。`;
+          ? `提示：Gemini 原生「正在连接 Agentdock」已静默 ${sec} 秒（若本机正在跑长命令/下载请勿打断；确认真卡死可手动点「🔄 停止并重试」）。`
+          : `提示：Gemini 原生 @Agentdock 已无变化 ${sec} 秒。确认真卡死时可手动点「🔄 停止并重试」。`;
         renderHud();
       }
       if (
+        state.autoRecoverGeminiHang === true &&
+        connectingText &&
+        !answerNowVisible &&
         elapsed >= recoverMs &&
-        state.autoRecoverGeminiHang &&
         cooldownOk &&
         !state.halted &&
         !state.busy &&
         !state.geminiRecoveryLimitHit &&
-        state.geminiStuckRecoveryCount < 2
+        state.geminiStuckRecoveryCount < 1
       ) {
         void recoverGeminiMcpHang(true);
       }
@@ -1986,6 +2105,12 @@
   }
 
   function renderHud() {
+    if (!state.contextInvalidated && !isCurrentPageEligible()) {
+      host.style.display = 'none';
+      return;
+    }
+    host.style.display = '';
+
     const hasTurns =
       SITE === 'aistudio' &&
       Boolean(document.querySelector('ms-chat-turn, [data-turn-role="Model"], [data-turn-role="User"]'));
@@ -1995,9 +2120,11 @@
       SITE !== 'aistudio' ||
       ((sysReady || legacyNativeReady) && !state.lastMountError && !state.lastSawThoughtSigError);
     const geminiSkillsActive = SITE === 'gemini' && (isGeminiSkillEditorOpen() || isGeminiSkillsPage());
+    const unmountedBlankNewChat = SITE === 'aistudio' && !aiReady && !hasTurns;
+    const riskyNativeFc = SITE === 'aistudio' && !sysReady && isAiStudioNativeFcOn();
     const dotClass = !state.connected || state.lastMountError
       ? 'err'
-      : !state.hasToken || state.toolCount === 0 || !aiReady || state.geminiStuckAlerted
+      : !state.hasToken || state.toolCount === 0 || unmountedBlankNewChat || riskyNativeFc || state.lastSawThoughtSigError || state.geminiStuckAlerted
         ? 'warn'
         : 'ok';
 
@@ -2149,7 +2276,7 @@
            </label>
            <label class="toggle">
              <input type="checkbox" id="autoRecoverGeminiChk" ${state.autoRecoverGeminiHang ? 'checked' : ''} />
-             <span>原生连接真卡死自动重试（零变化 ≥120s，不打断深度思考）</span>
+             <span>原生连接卡死自动停止重试（默认关闭，建议只用手动按钮）</span>
            </label>`
         : '';
 
@@ -2165,7 +2292,7 @@
         <div class="top">
           <div class="top-left">
             <span class="dot ${dotClass}"></span>
-            <span>AgentDock · ${SITE === 'aistudio' ? 'AI Studio' : 'Gemini Web'}</span>
+            <span>AgentDock · ${SITE === 'aistudio' ? 'AI Studio' : 'Gemini Web'}${EXT_VERSION ? ` · v${esc(EXT_VERSION)}` : ''}</span>
           </div>
           <div class="top-btns">
             <button class="small" id="refreshBtn" title="重新检测本机 AgentDock">刷新</button>
@@ -2356,16 +2483,17 @@
 
   // Auto-refresh HUD status immediately when user saves Bearer Token or settings in popup
   try {
-    chrome.storage?.onChanged?.addListener((changes, area) => {
+    storageChangeListener = (changes, area) => {
       if (area === 'local' && (changes.token || changes.mcpUrl || changes.preset || changes.autoRun || changes.autoAttachAiStudio || changes.autoApproveGeminiMcp || changes.autoRecoverGeminiHang || changes.maxAutoSteps)) {
         void pingHost();
       }
-    });
+    };
+    chrome.storage?.onChanged?.addListener(storageChangeListener);
   } catch {}
 
   function getAiStudioSelectedModelText() {
-    const el = document.querySelector('ms-model-selector .model-selector-card, ms-model-selector');
-    return (el?.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+    const { modelId, modelTitle } = getAiStudioModelMeta();
+    return `${modelId} ${modelTitle}`.trim().slice(0, 160);
   }
 
   function hasAiStudioModelUnavailableBanner() {
@@ -2376,10 +2504,14 @@
   }
 
   function hasAiStudioThoughtSignatureBanner() {
-    const targets = [
-      ...document.querySelectorAll('ms-chat-turn, .model-prompt-container, [data-turn-role="Model"], [role="alert"], .mat-mdc-snack-bar-container, .error-message'),
-    ];
-    return targets.some(el => /missing a thought_signature/i.test(el?.textContent || ''));
+    // O(1) tail scan: inspect only the latest 2 turns + active alerts/snackbars so 800k-token threads never lag!
+    const allTurns = document.querySelectorAll('ms-chat-turn, .model-prompt-container, [data-turn-role="Model"]');
+    const tailTurns = [];
+    for (let i = Math.max(0, allTurns.length - 2); i < allTurns.length; i++) {
+      tailTurns.push(allTurns[i]);
+    }
+    const alerts = document.querySelectorAll('[role="alert"], .mat-mdc-snack-bar-container, .error-message');
+    return [...tailTurns, ...alerts].some(el => /missing a thought_signature/i.test(el?.textContent || ''));
   }
 
   function tryRecoverAiStudioUrlContextCard() {
@@ -2392,7 +2524,7 @@
         isVisible(b) &&
         !b.disabled &&
         !b.closest('#agentdock-bridge-host') &&
-        /^Enable URL Context$/i.test((b.textContent || '').replace(/\s+/g, ' ').trim())
+        /^(?:Enable URL Context|启用\s*URL\s*(?:上下文|Context))$/i.test((b.textContent || '').replace(/\s+/g, ' ').trim())
     );
     if (!enableBtn) return false;
     state.lastUrlContextAutoEnableAt = Date.now();
@@ -2414,12 +2546,13 @@
 
   // Watch AI Studio SPA navigation, model switching & bridge state in real time
   if (SITE === 'aistudio') {
+    let lastEligibleState = isCurrentPageEligible();
     state.lastObservedModel = getAiStudioSelectedModelText();
     state.watcherTimerId = setInterval(() => {
       if (state.contextInvalidated) return;
       const urlChanged = location.href !== state.lastObservedUrl;
       const curModel = getAiStudioSelectedModelText();
-      const modelChanged = Boolean(curModel && state.lastObservedModel && curModel !== state.lastObservedModel);
+      const modelChanged = Boolean(curModel && curModel !== state.lastObservedModel);
       if (curModel) state.lastObservedModel = curModel;
 
       if (urlChanged) {
@@ -2447,12 +2580,20 @@
       if (urlChanged || modelChanged) {
         state.lastObservedUrl = location.href;
         state.aiStudioVerifiedCount = 0;
+        state.lastMountError = '';
         state.lastSawModelUnavailable = false;
         state.lastSawThoughtSigError = false;
         if (modelChanged || /\/prompts\/new_chat\b/i.test(location.pathname)) {
           state.autoAttachAttemptedUrls.delete(`${location.pathname}${location.search}`);
         }
       }
+
+      const eligibleNow = isCurrentPageEligible();
+      if (eligibleNow !== lastEligibleState || urlChanged || modelChanged) {
+        lastEligibleState = eligibleNow;
+        renderHud();
+      }
+      if (!eligibleNow) return;
       const sysReady = isAiStudioBridgeReady();
       const nextMode = sysReady ? 'system' : isAiStudioNativeFcOn() ? 'native' : '';
       const fnActive = isAiStudioFunctionCallingActive();
@@ -2523,6 +2664,7 @@
         }
         renderHud();
       }
+      if (!isCurrentPageEligible()) return;
       const skillOpenNow = isGeminiSkillEditorOpen();
       if (skillOpenNow !== lastSkillEditorState) {
         lastSkillEditorState = skillOpenNow;
@@ -2540,14 +2682,26 @@
   }
 
   // Bootstrap: ignore pre-existing blocks in already-open chat history
-  setTimeout(() => {
+  bootstrapTimer = setTimeout(() => {
+    bootstrapTimer = null;
     scanForToolCalls(true);
     void pingHost();
   }, 1500);
 
-  let debounceTimer = null;
+  let lastEligCheckAt = 0;
   const observer = new MutationObserver(() => {
-    if (Date.now() - state.bootstrappedAt < 2500) return;
+    const now = Date.now();
+    if (now - lastEligCheckAt >= 300) {
+      lastEligCheckAt = now;
+      if (!isCurrentPageEligible()) {
+        if (host.style.display !== 'none') renderHud();
+        return;
+      }
+      if (host.style.display === 'none') renderHud();
+    }
+    if (now - state.bootstrappedAt < 2500) return;
+    if (!isCurrentPageEligible()) return;
+    if (isModelStreaming()) return;
     clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => scanForToolCalls(false), 1200);
   });

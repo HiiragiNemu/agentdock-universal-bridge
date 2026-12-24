@@ -53,7 +53,14 @@ async function init() {
     $('autoSubmit').checked = c.autoSubmit !== false;
     $('autoAttachAiStudio').checked = c.autoAttachAiStudio !== false;
     $('autoApproveGeminiMcp').checked = c.autoApproveGeminiMcp !== false;
-    $('autoRecoverGeminiHang').checked = c.autoRecoverGeminiHang !== false;
+    $('autoRecoverGeminiHang').checked = Boolean(c.autoRecoverGeminiHang);
+    try {
+      const extVer = chrome.runtime.getManifest?.().version;
+      if (extVer) {
+        const h1 = document.querySelector('h1');
+        if (h1) h1.title = `Extension v${extVer}`;
+      }
+    } catch {}
     await refreshStatus();
   } catch (err) {
     setStatus(err.message, 'err');

@@ -4,6 +4,7 @@ import {
   coerceArgumentsForMcp,
   detectHostOsFromTools,
   filterToolsByPreset,
+  guardInfiniteSyncCommand,
   mcpToolsToAiStudioDeclarations,
 } from './lib/gemini-schema.mjs';
 
@@ -16,7 +17,7 @@ const DEFAULT_CONFIG = {
   autoSubmit: true,
   autoAttachAiStudio: true,
   autoApproveGeminiMcp: true,
-  autoRecoverGeminiHang: true,
+  autoRecoverGeminiHang: false, // Opt-in only: never auto-stop or inject retry messages during long local commands / deep thinking
   maxAutoSteps: 0, // 0 = unlimited for long-horizon tasks (only manual stop or 5x identical stuck loop pauses)
   maxOutputChars: 16000,
 };
@@ -48,7 +49,12 @@ async function getHostOs(tools = cachedTools, override = 'auto') {
 }
 
 async function loadConfig() {
-  const stored = await chrome.storage.local.get([...Object.keys(DEFAULT_CONFIG), 'autoStepsCapV2', 'autoStepsCapV3']);
+  const stored = await chrome.storage.local.get([
+    ...Object.keys(DEFAULT_CONFIG),
+    'autoStepsCapV2',
+    'autoStepsCapV3',
+    'hangRecoverOptInV1',
+  ]);
   // v1.2.0 migration: default to 0 (unlimited steps for long-horizon tasks; smart stuck-loop guard replaces low step caps).
   if (!stored.autoStepsCapV3) {
     if (stored.maxAutoSteps === undefined || Number(stored.maxAutoSteps) === 10 || Number(stored.maxAutoSteps) === 30) {
@@ -56,8 +62,15 @@ async function loadConfig() {
     }
     await chrome.storage.local.set({ maxAutoSteps: stored.maxAutoSteps, autoStepsCapV3: true });
   }
+  // v1.5.1 migration: autoRecoverGeminiHang is strictly opt-in (default OFF) so legitimate long-running local tools
+  // or silent deep thinking are never interrupted or spammed with unsolicited retry prompts.
+  if (!stored.hangRecoverOptInV1) {
+    stored.autoRecoverGeminiHang = false;
+    await chrome.storage.local.set({ autoRecoverGeminiHang: false, hangRecoverOptInV1: true });
+  }
   delete stored.autoStepsCapV2;
   delete stored.autoStepsCapV3;
+  delete stored.hangRecoverOptInV1;
   return { ...DEFAULT_CONFIG, ...stored };
 }
 
@@ -81,7 +94,7 @@ function sanitizeConfigForContent(cfg) {
     autoSubmit: Boolean(cfg.autoSubmit),
     autoAttachAiStudio: cfg.autoAttachAiStudio !== false,
     autoApproveGeminiMcp: cfg.autoApproveGeminiMcp !== false,
-    autoRecoverGeminiHang: cfg.autoRecoverGeminiHang !== false,
+    autoRecoverGeminiHang: Boolean(cfg.autoRecoverGeminiHang),
     maxAutoSteps: Number.isFinite(rawCap) && rawCap >= 0 ? Math.min(500, Math.floor(rawCap)) : 0,
     maxOutputChars: Number(cfg.maxOutputChars) || 16000,
   };
@@ -205,7 +218,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         autoSubmit: message.config?.autoSubmit !== false,
         autoAttachAiStudio: message.config?.autoAttachAiStudio !== false,
         autoApproveGeminiMcp: message.config?.autoApproveGeminiMcp !== false,
-        autoRecoverGeminiHang: message.config?.autoRecoverGeminiHang !== false,
+        autoRecoverGeminiHang: Boolean(message.config?.autoRecoverGeminiHang),
         maxAutoSteps: (() => {
           const v = Number(message.config?.maxAutoSteps);
           return Number.isFinite(v) && v >= 0 ? Math.min(500, Math.floor(v)) : 0;
@@ -328,7 +341,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           try { await ensureTools(cfg); } catch {}
         }
         const toolSpec = cachedTools.find(t => t.name === toolName);
-        const finalArgs = toolSpec ? coerceArgumentsForMcp(args, toolSpec.inputSchema) : args;
+        const coercedArgs = toolSpec ? coerceArgumentsForMcp(args, toolSpec.inputSchema) : args;
+        const finalArgs = guardInfiniteSyncCommand(toolName, coercedArgs);
         const rawResult = await mcp.callTool(toolName, finalArgs);
         const formatted = formatMcpCallResult(rawResult, cfg.maxOutputChars);
         const elapsedMs = Date.now() - started;

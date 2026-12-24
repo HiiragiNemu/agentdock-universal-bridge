@@ -307,6 +307,93 @@ export function getHostOsProfile(hostOs) {
   return HOST_OS_PROFILES[hostOs] || HOST_OS_PROFILES.windows;
 }
 
+const AI_STUDIO_NON_PLAYGROUND_PATH_RE =
+  /^\/(?:app\/)?(?:live|library|apps|build|api-keys|apikey|docs|documentation|usage|billing|spend|logs|datasets|rate-limit|projects|files|storage|settings|plan_information|tuning|tuned|prompts\/history)(?:\/|$)/i;
+
+/**
+ * Classifies whether a Google AI Studio page & selected model should activate AgentDock local host tools.
+ * Automatically excludes non-Playground management/build/live routes AND autonomous cloud agents
+ * (Deep Research, Antigravity Agent), media generators (Nano Banana / Imagen, Genie / Omni / Veo,
+ * TTS / Transcribe / Live / Lyria), calibrated Decision / Embedding models, and any model where
+ * AI Studio disables System instructions ("Not supported for this model").
+ */
+export function classifyAiStudioTarget({
+  pathname = '/',
+  search = '',
+  modelId = '',
+  modelTitle = '',
+  sysCardDisabled = false,
+  sysCardText = '',
+  promptPlaceholder = '',
+} = {}) {
+  const pathStr = String(pathname || '/');
+  if (AI_STUDIO_NON_PLAYGROUND_PATH_RE.test(pathStr)) {
+    return { eligible: false, category: 'non-playground' };
+  }
+
+  let urlModel = '';
+  try {
+    urlModel = new URLSearchParams(String(search || '')).get('model') || '';
+  } catch {}
+
+  const combinedModel = `${modelId || ''} ${urlModel} ${modelTitle || ''}`.toLowerCase();
+
+  if (/\bdeep[-_\s]?research\b/i.test(combinedModel)) {
+    return { eligible: false, category: 'deep-research' };
+  }
+  if (/\bantigravity[-_\s]?(?:preview|agent)\b/i.test(combinedModel)) {
+    return { eligible: false, category: 'cloud-agent' };
+  }
+  if (/\bnano[-_\s]?banana\b|(?:^|[-_\s])image(?:s|n)?(?:\b|[-_\d])|\bimagen\b/i.test(combinedModel)) {
+    return { eligible: false, category: 'image-gen' };
+  }
+  if (/\bgenie(?:[-_\s]?\d|\b)|\bgemini[-_\s]?omni\b|\bveo(?:[-_\s]?\d|\b)/i.test(combinedModel)) {
+    return { eligible: false, category: 'video-world' };
+  }
+  if (/(?:^|[-_\s])tts(?:\b|[-_\d])|\btranscribe\b|(?:^|[-_\s])live(?:\b|[-_\d])|\blyria\b/i.test(combinedModel)) {
+    return { eligible: false, category: 'audio-music-live' };
+  }
+  if (/\bgemini[-_\s]?decision\b|\bembedding\b|\brobotics[-_\s]?er[^\n]*streaming\b/i.test(combinedModel)) {
+    return { eligible: false, category: 'specialized' };
+  }
+  if (/what our agents can do/i.test(String(promptPlaceholder || ''))) {
+    return { eligible: false, category: 'cloud-agent' };
+  }
+  if (
+    sysCardDisabled ||
+    /not supported for this model|不支持此模型|不适用于此模型/i.test(String(sysCardText || ''))
+  ) {
+    return { eligible: false, category: 'system-instructions-unsupported' };
+  }
+  return { eligible: true, category: 'chat' };
+}
+
+const INFINITE_FOLLOW_CMD_RE =
+  /\b(?:Get-Content|gc|cat)\b[^\r\n;&|]*\s-Wait\b|\btail\b[^\r\n;&|]*\s(?:-[A-Za-z0-9]*[fF][A-Za-z0-9]*|--follow\b)|\bping(?:\.exe)?\b[^\r\n;&|]*\s-t\b|\b(?:journalctl|docker\s+logs|kubectl\s+logs)\b[^\r\n;&|]*\s(?:-f|--follow)\b|(?:^|(?:&&|\|\||;)\s*)watch(?:\s+|$)/i;
+
+/**
+ * Safety net for `exec_command`: if a model accidentally passes an infinite log-follow command
+ * (such as `Get-Content ... -Wait`, `tail -f`, `ping -t`, `docker logs -f`) with `execution_mode: "sync"`,
+ * automatically convert it to bounded `execution_mode: "auto"` (`yield_time_ms: 4000`) so it returns
+ * a live snapshot within 4s instead of hanging the browser Service Worker for 2 minutes.
+ */
+export function guardInfiniteSyncCommand(toolName, args) {
+  if (toolName !== 'exec_command' || !args || typeof args !== 'object' || Array.isArray(args)) {
+    return args;
+  }
+  const cmd = String(args.cmd || '');
+  const mode = String(args.execution_mode || 'sync').toLowerCase();
+  if (mode === 'sync' && INFINITE_FOLLOW_CMD_RE.test(cmd)) {
+    const rawYield = Number(args.yield_time_ms);
+    return {
+      ...args,
+      execution_mode: 'auto',
+      yield_time_ms: Number.isFinite(rawYield) && rawYield > 0 ? Math.min(rawYield, 10000) : 4000,
+    };
+  }
+  return args;
+}
+
 /**
  * Generates a compact, reliable tool-calling system instruction for AI Studio / Gemini Web
  * Universal Bridge mode (no Docker, direct host control via AgentDock on Windows/Linux/macOS).
@@ -351,7 +438,7 @@ export function buildUniversalSystemPrompt(tools, { preset = 'core+browser', mod
       '',
       'Strict rules:',
       '1. Emit a single JSON object `{"tool": "...", "arguments": {...}}` inside ```agentdock-tool``` (or a JSON array `[{"tool":...}, ...]` for parallel calls). Stop immediately after the closing ``` without fabricating any output.',
-      `2. ${profile.execRule}${execModeRule} Prefer dedicated file tools (\`read_file\`, \`search_text\`, \`list_dir\`, \`file_edit\`) over shell one-liners for reading, searching, or editing files.`,
+      `2. ${profile.execRule}${execModeRule} Prefer dedicated file tools (\`read_file\`, \`search_text\`, \`list_dir\`, \`file_edit\`) over shell one-liners for reading, searching, or editing files. NEVER run non-terminating follow/stream commands (\`Get-Content -Wait\`, \`tail -f\`, \`ping -t\`, \`watch\`) with \`"execution_mode": "sync"\` — read a bounded snapshot (\`Get-Content -Tail 30\` / \`tail -n 30\`), or start long background jobs with \`"execution_mode": "async"\` and poll via \`session_observe\`.`,
       '3. Natural-language final answer rule: As soon as you receive `<agentdock_result>`, continue executing the next step if the task is not finished yet; when done, answer clearly and naturally in the user\'s language (e.g. concise Chinese with clean sections/bullets) based on the real returned data. NEVER dump raw JSON unless explicitly requested.',
       '4. Long-horizon autonomy rule: For multi-step local tasks, keep chaining tool calls turn-by-turn until the entire user goal is genuinely verified and complete. Do not stop halfway unless you truly need user input.',
       '5. If a user message does not require local computer access, answer normally without emitting any `agentdock-tool` block.',
@@ -372,7 +459,7 @@ export function buildUniversalSystemPrompt(tools, { preset = 'core+browser', mod
     '',
     '输出约定：',
     '1. 需要本机信息时，在回复末尾输出一个 `agentdock-tool` 代码块（可为单个 JSON 对象，或数组 `[{"tool":...}, ...]`），然后停止并等待我把 `<agentdock_result>` 贴回给你。',
-    `2. ${profile.execRuleZh}${execModeRuleZh} 读写或搜索文件优先使用专用的 \`read_file\` / \`search_text\` / \`list_dir\` / \`file_edit\` 工具，而非复杂的一行 Shell 脚本。`,
+    `2. ${profile.execRuleZh}${execModeRuleZh} 读写或搜索文件优先使用专用的 \`read_file\` / \`search_text\` / \`list_dir\` / \`file_edit\` 工具，而非复杂的一行 Shell 脚本；严禁在 \`"execution_mode": "sync"\` 下运行不会自动退出的流式监听命令（如 \`Get-Content -Wait\`、\`tail -f\`、\`ping -t\`），查看日志请读快照（如 \`Get-Content -Tail 30\` / \`tail -n 30\`），长耗时后台任务请用 \`"execution_mode": "async"\` 配合 \`session_observe\`。`,
     '3. 长程自动化约定：多步骤本机任务请收到 `<agentdock_result>` 后继续推进下一步，直到全部目标真正验证完成，再用清晰自然的中文汇总结果，不要半途停止，也不要堆砌原始 JSON。',
     '4. 只需要普通回答、不需要查本机时，直接正常回答即可。',
     '',
