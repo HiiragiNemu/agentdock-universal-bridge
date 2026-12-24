@@ -122,6 +122,7 @@
       storageChangeListener = null;
     }
     try { observer.disconnect(); } catch {}
+    try { document.getElementById('agentdock-compact-style')?.remove(); } catch {}
   }
   window.__AGENTDOCK_CLEANUP__ = cleanupBridgeInstance;
 
@@ -302,8 +303,10 @@
       return true;
     };
     const geminiSend = [
+      'gem-icon-button.send-button.has-input.submit:not(.stop) button:not([disabled]):not([aria-disabled="true"])',
       'gem-icon-button.send-button.submit:not(.stop) button:not([disabled]):not([aria-disabled="true"])',
       'button.send-button.submit:not(.stop):not([disabled]):not([aria-disabled="true"])',
+      'div[data-test-id="send-button-container"].visible gem-icon-button:not(.stop) button:not([disabled]):not([aria-disabled="true"])',
       'div[data-test-id="send-button-container"] gem-icon-button:not(.stop) button:not([disabled]):not([aria-disabled="true"])',
       'div[data-test-id="send-button-container"] button:not(.stop):not([disabled]):not([aria-disabled="true"])',
       'button[aria-label*="发送"]:not(.stop):not([disabled]):not([aria-disabled="true"])',
@@ -318,11 +321,11 @@
         if (isValidSendBtn(btn)) return btn;
       }
     }
-    // Tier 2: semantic Material icon inside composer (works across any Chinese/English aria-label wording)
+    // Tier 2: semantic Material icon inside composer (live Gemini Web uses arrow_upward or send)
     const composer = findComposerRegion();
     if (composer) {
       const sendIcon = composer.querySelector(
-        'mat-icon[fonticon="send"], mat-icon[data-mat-icon-name="send"], [data-icon="send"]'
+        'mat-icon[fonticon="arrow_upward"], mat-icon[data-mat-icon-name="arrow_upward"], mat-icon[fonticon="send"], mat-icon[data-mat-icon-name="send"], [data-icon="send"]'
       );
       const iconBtn = sendIcon?.closest('button, [role="button"]');
       if (iconBtn && isValidSendBtn(iconBtn)) return iconBtn;
@@ -330,31 +333,65 @@
     return allowStructural ? findSendButtonStructuralFallback() : null;
   }
 
-  async function waitAndClickGeminiSend(inp = null, timeoutMs = 4500) {
+  async function waitAndClickGeminiSend(inp = null, timeoutMs = 6000) {
     if (SITE !== 'gemini') return clickSendButton();
     const targetInp = inp || findPromptInput();
+    const initialText = String(targetInp?.value ?? targetInp?.textContent ?? '').trim();
+    const didSubmit = clickedBtn => {
+      if (isModelStreaming()) return true;
+      if (clickedBtn && !clickedBtn.isConnected) return true;
+      const curInp = targetInp && targetInp.isConnected ? targetInp : findPromptInput();
+      if (!curInp) return true;
+      const cur = String(curInp.value ?? curInp.textContent ?? '').trim();
+      if (cur.length === 0) return true;
+      if (initialText.length > 0 && cur !== initialText) return true;
+      return false;
+    };
+
     const deadline = Date.now() + timeoutMs;
     let attempt = 0;
-    while (Date.now() < deadline) {
+    let clicks = 0;
+    while (Date.now() < deadline && clicks < 3) {
       if (selfDestructIfOrphaned()) return false;
       const btn = findGeminiSendButton({ allowStructural: attempt >= 3 });
       if (btn) {
-        // Click EXACTLY ONCE once an enabled non-stop Send button is ready (never double-send!)
+        // Live Gemini Web mounts [data-test-id="send-button-container"] with an Angular enter animation
+        // (`ng-animating`). Wait briefly for the enter animation to finish before clicking so clicks aren't dropped!
+        const animating = Boolean(btn.closest('.ng-animating'));
+        if (animating && attempt < 6) {
+          attempt++;
+          await sleepMs(140);
+          continue;
+        }
+        clicks++;
         btn.click();
-        return true;
+        // Verify submission over 850ms: if .ql-editor clears, send button unmounts, or streaming starts, return immediately!
+        const verified = await waitForCondition(() => didSubmit(btn), 850, 120);
+        if (verified) return true;
+        // Click was swallowed (e.g., Quill still syncing ngModel): re-dispatch input event once before next click
+        const curInp = targetInp && targetInp.isConnected ? targetInp : findPromptInput();
+        if (curInp && !isModelStreaming()) {
+          curInp.focus();
+          try {
+            curInp.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: '' }));
+          } catch {
+            curInp.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+          }
+        }
       }
       attempt++;
-      await sleepMs(160);
+      await sleepMs(180);
     }
 
-    // Final fallback: Enter key inside the focused composer
+    // Final fallback: Enter key inside the focused composer (only if text is still stranded)
     const curInp = targetInp && targetInp.isConnected ? targetInp : findPromptInput();
-    if (curInp && !isModelStreaming()) {
+    if (curInp && !isModelStreaming() && !didSubmit(null)) {
       curInp.focus();
       curInp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
-      return true;
+      const verified = await waitForCondition(() => didSubmit(null), 600, 120);
+      return Boolean(verified);
     }
-    return false;
+    return true;
   }
 
   function findPromptInput() {
@@ -442,8 +479,22 @@
         } catch {}
       }
       if (!usedExec) {
-        // Direct write avoids slow Blink execCommand reflows on multi-line tool results in Quill (.ql-editor)
-        el.textContent = text;
+        // Build native Quill <p> paragraphs in a single DocumentFragment so Gemini's Quill editor
+        // immediately recognizes multi-line <agentdock_result> content and mounts has-input Send button cleanly.
+        if (el.classList.contains('ql-editor')) {
+          const frag = document.createDocumentFragment();
+          const lines = String(text).split(/\r?\n/);
+          for (const line of lines) {
+            const p = document.createElement('p');
+            if (line) p.textContent = line;
+            else p.appendChild(document.createElement('br'));
+            frag.appendChild(p);
+          }
+          el.replaceChildren(frag);
+          el.classList.remove('ql-blank');
+        } else {
+          el.textContent = text;
+        }
       }
       try {
         el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertFromPaste', data: text }));
@@ -715,6 +766,7 @@
     }
 
     if (added > 0) {
+      compactBridgeNodes();
       renderHud();
       if (state.autoRun && !state.halted && !state.busy) {
         void processNextPending(true);
@@ -1542,6 +1594,129 @@
     // Pick up any unanswered tool blocks or native Function Call cards already waiting on the page after reload
     if (SITE === 'aistudio') {
       scanForToolCalls(false);
+    }
+  }
+
+  // ---- Auto-Collapse Giant Bridge JSON Blocks & <agentdock_result> Turns ----
+  // Keeps Gemini Web & AI Studio chat feeds clean and readable (click any compact pill to expand/collapse)
+  // without altering underlying DOM text nodes.
+  function ensureCompactStyles() {
+    if (document.getElementById('agentdock-compact-style')) return;
+    const st = document.createElement('style');
+    st.id = 'agentdock-compact-style';
+    st.textContent = `
+      [data-agentdock-compact]:not([data-agentdock-expanded="1"]) {
+        position: relative !important;
+        max-height: 36px !important;
+        min-height: 32px !important;
+        overflow: hidden !important;
+        border-radius: 10px !important;
+        cursor: pointer !important;
+      }
+      [data-agentdock-compact]:not([data-agentdock-expanded="1"]) > * {
+        opacity: 0 !important;
+        pointer-events: none !important;
+      }
+      [data-agentdock-compact]:not([data-agentdock-expanded="1"])::before {
+        content: attr(data-agentdock-summary);
+        position: absolute;
+        inset: 0;
+        display: flex;
+        align-items: center;
+        padding: 0 12px;
+        font-size: 12px;
+        font-weight: 500;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+        color: #9ecbff;
+        background: rgba(22, 27, 34, 0.92);
+        border: 1px solid rgba(56, 139, 253, 0.35);
+        border-radius: 10px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        z-index: 2;
+      }
+      [data-agentdock-compact="call"]:not([data-agentdock-expanded="1"])::before {
+        color: #7ee787;
+        border-color: rgba(63, 185, 80, 0.35);
+      }
+      [data-agentdock-compact][data-agentdock-expanded="1"]::before {
+        content: attr(data-agentdock-expanded-label);
+        display: block;
+        padding: 4px 10px;
+        margin-bottom: 6px;
+        font-size: 11px;
+        color: #8b949e;
+        background: rgba(22, 27, 34, 0.85);
+        border: 1px solid rgba(139, 148, 158, 0.25);
+        border-radius: 8px;
+        cursor: pointer;
+      }
+    `;
+    (document.head || document.documentElement).appendChild(st);
+  }
+
+  function compactBridgeNodes() {
+    if (selfDestructIfOrphaned() || !isCurrentPageEligible()) return;
+    ensureCompactStyles();
+
+    const attachToggle = el => {
+      if (el.dataset.agentdockToggleBound) return;
+      el.dataset.agentdockToggleBound = '1';
+      el.addEventListener(
+        'click',
+        e => {
+          if (el.dataset.agentdockExpanded !== '1') {
+            e.preventDefault();
+            e.stopPropagation();
+            el.dataset.agentdockExpanded = '1';
+          } else if (e.target === el) {
+            el.dataset.agentdockExpanded = '0';
+          }
+        },
+        { signal: lifecycleAc.signal }
+      );
+    };
+
+    // 1. Collapse <agentdock_result ...> auto-reply user turns into sleek 1-line summary pills
+    const userTurns = document.querySelectorAll('user-query, [data-turn-role="User"]');
+    for (const turn of userTurns) {
+      if (turn.dataset.agentdockCompact) continue;
+      const raw = (turn.textContent || '').trim();
+      if (!raw.startsWith('<agentdock_result')) continue;
+      const tools = [...raw.matchAll(/<agentdock_result\s+tool="([^"]+)"\s+ok="(true|false)"(?:\s+elapsed_ms="(\d+)")?/g)];
+      const label =
+        tools.length > 0
+          ? tools.map(m => `${m[2] === 'true' ? '✓' : '✗'} ${m[1]}${m[3] ? ` (${m[3]}ms)` : ''}`).join(' · ')
+          : '本机执行结果';
+      const target =
+        turn.querySelector('.query-text, .user-query-bubble-with-background, .query-content') || turn;
+      if (target.dataset.agentdockCompact) continue;
+      target.dataset.agentdockCompact = 'result';
+      target.dataset.agentdockSummary = `⚡ 已自动回传本机结果：${label}  ·  点击展开原文`;
+      target.dataset.agentdockExpandedLabel = `▼ 本机回传原文（${label}）· 点击标题栏收起`;
+      attachToggle(target);
+    }
+
+    // 2. Collapse completed agentdock-tool JSON code blocks in model responses (never while streaming!)
+    if (!isModelStreaming()) {
+      const blocks = document.querySelectorAll('model-response code-block, ms-code-block');
+      for (const blk of blocks) {
+        if (blk.dataset.agentdockCompact || isInsideUserTurn(blk)) continue;
+        const codeEl = blk.querySelector('pre code, code');
+        if (!codeEl) continue;
+        const raw = (codeEl.textContent || '').trim();
+        if (!raw.startsWith('{') && !raw.startsWith('[')) continue;
+        const calls = parseToolBlockJson(raw);
+        if (!calls) continue;
+        const allKnown = state.knownTools.size === 0 || calls.every(c => state.knownTools.has(c.tool));
+        if (!allKnown) continue;
+        const names = calls.map(c => c.tool).join(' + ');
+        blk.dataset.agentdockCompact = 'call';
+        blk.dataset.agentdockSummary = `🔧 本机工具调用：${names}  ·  点击查看参数 JSON`;
+        blk.dataset.agentdockExpandedLabel = `▼ 本机工具调用参数（${names}）· 点击标题栏收起`;
+        attachToggle(blk);
+      }
     }
   }
 
@@ -2723,6 +2898,7 @@
         maybeAutoAttachAiStudio();
       }
       // Long-horizon safety net: recover Enable URL Context card & re-scan when idle
+      compactBridgeNodes();
       if (Date.now() - state.bootstrappedAt >= 2500 && state.autoRun && !state.halted && !state.busy && !isModelStreaming()) {
         if (!tryRecoverAiStudioUrlContextCard()) {
           scanForToolCalls(false);
@@ -2763,6 +2939,7 @@
         renderHud();
       }
       if (Date.now() - state.bootstrappedAt >= 2500 && !state.contextInvalidated) {
+        compactBridgeNodes();
         void maybeConsumePendingGeminiSkill();
         checkGeminiMcpHang();
         tryAutoApproveGeminiMcp();
@@ -2777,6 +2954,7 @@
   bootstrapTimer = setTimeout(() => {
     bootstrapTimer = null;
     scanForToolCalls(true);
+    compactBridgeNodes();
     void pingHost();
   }, 1500);
 
