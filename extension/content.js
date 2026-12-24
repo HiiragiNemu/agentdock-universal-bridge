@@ -1607,15 +1607,19 @@
     st.textContent = `
       [data-agentdock-compact]:not([data-agentdock-expanded="1"]) {
         position: relative !important;
+        display: block !important;
+        height: 36px !important;
         max-height: 36px !important;
-        min-height: 32px !important;
+        min-height: 36px !important;
+        padding: 0 !important;
+        margin: 6px 0 !important;
         overflow: hidden !important;
         border-radius: 10px !important;
         cursor: pointer !important;
+        box-sizing: border-box !important;
       }
       [data-agentdock-compact]:not([data-agentdock-expanded="1"]) > * {
-        opacity: 0 !important;
-        pointer-events: none !important;
+        display: none !important;
       }
       [data-agentdock-compact]:not([data-agentdock-expanded="1"])::before {
         content: attr(data-agentdock-summary);
@@ -1679,26 +1683,33 @@
     };
 
     // 1. Collapse <agentdock_result ...> auto-reply user turns into sleek 1-line summary pills
+    // Note: Gemini <user-query> prepends hidden screen-reader text (e.g. "你说" / "You said"), so check .includes()!
     const userTurns = document.querySelectorAll('user-query, [data-turn-role="User"]');
     for (const turn of userTurns) {
       if (turn.dataset.agentdockCompact) continue;
       const raw = (turn.textContent || '').trim();
-      if (!raw.startsWith('<agentdock_result')) continue;
+      const tagIdx = raw.indexOf('<agentdock_result');
+      if (tagIdx === -1 || tagIdx > 32) continue;
       const tools = [...raw.matchAll(/<agentdock_result\s+tool="([^"]+)"\s+ok="(true|false)"(?:\s+elapsed_ms="(\d+)")?/g)];
+      const fmtDur = ms => {
+        const n = Number(ms);
+        if (!Number.isFinite(n)) return '';
+        return n >= 1000 ? ` ${(n / 1000).toFixed(1)}s` : ` ${n}ms`;
+      };
       const label =
         tools.length > 0
-          ? tools.map(m => `${m[2] === 'true' ? '✓' : '✗'} ${m[1]}${m[3] ? ` (${m[3]}ms)` : ''}`).join(' · ')
+          ? tools.map(m => `${m[2] === 'true' ? '✓' : '✗'} ${m[1]}${fmtDur(m[3])}`).join(' · ')
           : '本机执行结果';
       const target =
-        turn.querySelector('.query-text, .user-query-bubble-with-background, .query-content') || turn;
+        turn.querySelector('.user-query-bubble-with-background, .query-content, .query-text') || turn;
       if (target.dataset.agentdockCompact) continue;
       target.dataset.agentdockCompact = 'result';
-      target.dataset.agentdockSummary = `⚡ 已自动回传本机结果：${label}  ·  点击展开原文`;
+      target.dataset.agentdockSummary = `⚡ 已自动回传本机结果：${label}  ·  点击展开`;
       target.dataset.agentdockExpandedLabel = `▼ 本机回传原文（${label}）· 点击标题栏收起`;
       attachToggle(target);
     }
 
-    // 2. Collapse completed agentdock-tool JSON code blocks in model responses (never while streaming!)
+    // 2. Collapse completed agentdock-tool JSON code blocks in model responses with brief argument preview
     if (!isModelStreaming()) {
       const blocks = document.querySelectorAll('model-response code-block, ms-code-block');
       for (const blk of blocks) {
@@ -1711,9 +1722,15 @@
         if (!calls) continue;
         const allKnown = state.knownTools.size === 0 || calls.every(c => state.knownTools.has(c.tool));
         if (!allKnown) continue;
-        const names = calls.map(c => c.tool).join(' + ');
+        const summarizeCall = c => {
+          const a = c.arguments || {};
+          const hint = a.cmd || a.path || a.workdir || a.action || a.session_id || '';
+          const shortHint = String(hint).replace(/\s+/g, ' ').trim().slice(0, 48);
+          return shortHint ? `${c.tool} (${shortHint}${String(hint).length > 48 ? '…' : ''})` : c.tool;
+        };
+        const names = calls.map(summarizeCall).join(' + ');
         blk.dataset.agentdockCompact = 'call';
-        blk.dataset.agentdockSummary = `🔧 本机工具调用：${names}  ·  点击查看参数 JSON`;
+        blk.dataset.agentdockSummary = `🔧 本机工具：${names}  ·  点击查看 JSON`;
         blk.dataset.agentdockExpandedLabel = `▼ 本机工具调用参数（${names}）· 点击标题栏收起`;
         attachToggle(blk);
       }
@@ -2408,8 +2425,10 @@
         : state.legacyZombieDetected
           ? '⚠️ 旧版残留运行中，请按 F5 刷新本页'
           : !state.connected
-          ? 'AgentDock 离线'
-          : geminiStuck
+            ? 'AgentDock 离线'
+            : state.busy
+              ? `⏳ 执行本机工具中${state.autoSteps > 0 ? ` · 第 ${state.autoSteps + 1} 步` : ''}...`
+              : geminiStuck
             ? '⚠️ Gemini 原生连接卡住'
             : pausedWithWork
               ? state.haltReason === 'loop'
