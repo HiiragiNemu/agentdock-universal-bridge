@@ -8,7 +8,7 @@
 
 ## 推荐入口总览（架构路线）
 
-> **重要路线说明（`v1.5.1`）**：本项目**不再推荐或适配 Google 官方封闭桌面客户端 `Gemini.exe`**（见下文实测说明）。需要独立桌面窗口体验请直接使用 Chromium 官方 `--app` / PWA 模式（`Launch-Gemini-App.bat`、`Launch-AIStudio-App.bat` 或 `./scripts/launch-web-app.sh`）；需要纯原生本地 MCP 协议免确认请直接使用 **Gemini CLI** 等原生客户端。
+> **重要路线说明（`v1.5.2`）**：本项目**不再推荐或适配 Google 官方封闭桌面客户端 `Gemini.exe`**（见下文实测说明）。需要独立桌面窗口体验请直接使用 Chromium 官方 `--app` / PWA 模式（`Launch-Gemini-App.bat`、`Launch-AIStudio-App.bat` 或 `./scripts/launch-web-app.sh`）；需要纯原生本地 MCP 协议免确认请直接使用 **Gemini CLI** 等原生客户端。
 
 | 入口方案 | 是否需要扩展 | 独立桌面窗口 | 中文界面 & 全部模型（含 Neon 高 / Hydrogen 高） | 带 `https://` 链接 / 内联 Python 脚本 | 推荐程度 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -21,10 +21,11 @@
 
 ---
 
-## 核心特性（`v1.5.1`）
+## 核心特性（`v1.5.2`）
 
-- **零误停 / 零刷屏设计（`v1.5.1` 默认关闭自动停止重发）**：
+- **零误停 / 零刷屏 + 可靠一键重试发送（`v1.5.1` / `v1.5.2`）**：
   - 实测 Gemini 网页版在本机 AgentDock 正常执行多分钟耗时命令（如下载模型、跑脚本）期间，界面会持续显示「正在连接 Agentdock」且无新增文本。因此从 `v1.5.1` 起，**「原生连接卡死自动停止重试」默认关闭**（老版本升级时自动迁移为关闭），扩展**绝不会擅自点击停止或向对话注入「刚才连接本机 AgentDock 时 Gemini 前端卡住了…」消息**；仅在长时间无进展时于右下角悬浮窗给出温和提示与手动「🔄 停止并重试」按钮，是否中断完全交由你掌控。
+  - `v1.5.2` 同时修复了 Gemini 中文界面下点击重试后消息滞留输入框不自动发送的问题：点击停止后会真实等待停止按钮消失，再匹配中英文发送按钮（`发送消息` / `发送` / `提交` / `Send` / `mat-icon[fonticon="send"]`）并严格排除 `[Neon 高 ▾]` 等模型下拉菜单按钮，确认发出为止。
 - **AI Studio 全场景智能兼容与自动隐藏（`v1.5.1`）**：
   - 仅在支持 System Instructions 的普通对话模型 Playground（如 `Gemini 4 Hydrogen / Neon / Helium`、`Gemini 3.x / 2.5` 等）激活悬浮窗与自动接入；
   - 在 **Deep Research / Deep Research Max**、**Antigravity 云端 Agent**、图像生成（Nano Banana / Imagen）、视频/世界模型（Genie / Omni / Veo）、音频/音乐/Live（TTS / Transcribe / Lyria / Live）、Decision / Embedding 模型、不支持 System Instructions 的模型，以及非对话页面（`/live`、`/library`、`/apps`、`/build`、`/api-keys`、`/docs`、`/usage`、`/billing`、`/settings` 等）**自动彻底隐藏 HUD 且不执行任何注入或扫描**；同时将错误横幅检查优化为 `O(1)` 尾部扫描，在 80 万+ Token 的超长研究报告页零卡顿。

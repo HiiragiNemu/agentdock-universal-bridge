@@ -227,11 +227,14 @@
   }
 
   function findSendButtonStructuralFallback() {
+    if (isModelStreaming()) return null;
     const region = findComposerRegion();
     if (!region) return null;
-    const EXCLUDE_RE = /(?:stop|停止|attach|upload|上传|mic|voice|语音|麦克风|tools|工具|close|关闭|menu|菜单|add|添加|more|更多|model|模型|screen|共享屏幕)/i;
+    const EXCLUDE_RE = /(?:stop|停止|attach|upload|上传|mic|voice|语音|麦克风|tools|工具|close|关闭|menu|菜单|add|添加|more|更多|model|模型|mode|模式|picker|选择|切换|neon|hydrogen|helium|flash|thinking|思考|auto|快速|canvas|research|研究|screen|共享屏幕)/i;
     const btns = [...region.querySelectorAll('button:not([disabled]):not([aria-disabled="true"])')].filter(b => {
       if (!isVisible(b) || b.closest('#agentdock-bridge-host') || b.closest('.stop')) return false;
+      // Never mistake model/mode dropdown triggers (e.g. "Neon 高 ▾") for the Send button
+      if (b.getAttribute('aria-haspopup') || b.hasAttribute('aria-expanded')) return false;
       const aria = `${b.getAttribute('aria-label') || ''} ${b.getAttribute('title') || ''} ${(b.textContent || '').trim()}`;
       if (EXCLUDE_RE.test(aria)) return false;
       return true;
@@ -240,6 +243,81 @@
     // Rightmost visible action button in the composer footer is reliably the Send/Run submit trigger
     btns.sort((a, b) => b.getBoundingClientRect().right - a.getBoundingClientRect().right);
     return btns[0];
+  }
+
+  function findGeminiSendButton({ allowStructural = true } = {}) {
+    if (SITE !== 'gemini' || isModelStreaming()) return null;
+    const isValidSendBtn = btn => {
+      if (!btn || !isVisible(btn) || btn.disabled || btn.getAttribute('aria-disabled') === 'true') return false;
+      if (btn.closest('#agentdock-bridge-host') || btn.closest('.stop')) return false;
+      if (btn.getAttribute('aria-haspopup') || btn.hasAttribute('aria-expanded')) return false;
+      const aria = `${btn.getAttribute('aria-label') || ''} ${btn.getAttribute('title') || ''}`;
+      if (/stop|停止/i.test(aria)) return false;
+      return true;
+    };
+    const geminiSend = [
+      'gem-icon-button.send-button.submit:not(.stop) button:not([disabled]):not([aria-disabled="true"])',
+      'button.send-button.submit:not(.stop):not([disabled]):not([aria-disabled="true"])',
+      'div[data-test-id="send-button-container"] gem-icon-button:not(.stop) button:not([disabled]):not([aria-disabled="true"])',
+      'div[data-test-id="send-button-container"] button:not(.stop):not([disabled]):not([aria-disabled="true"])',
+      'button[aria-label*="发送"]:not(.stop):not([disabled]):not([aria-disabled="true"])',
+      'button[aria-label*="提交"]:not(.stop):not([disabled]):not([aria-disabled="true"])',
+      'button[aria-label*="Send" i]:not(.stop):not([disabled]):not([aria-disabled="true"])',
+      'button[aria-label*="Submit" i]:not(.stop):not([disabled]):not([aria-disabled="true"])',
+      'button[type="submit"]:not(.stop):not([disabled]):not([aria-disabled="true"])',
+      'button.send-button:not(.stop):not([disabled]):not([aria-disabled="true"])',
+    ];
+    for (const sel of geminiSend) {
+      for (const btn of document.querySelectorAll(sel)) {
+        if (isValidSendBtn(btn)) return btn;
+      }
+    }
+    // Tier 2: semantic Material icon inside composer (works across any Chinese/English aria-label wording)
+    const composer = findComposerRegion();
+    if (composer) {
+      const sendIcon = composer.querySelector(
+        'mat-icon[fonticon="send"], mat-icon[data-mat-icon-name="send"], [data-icon="send"]'
+      );
+      const iconBtn = sendIcon?.closest('button, [role="button"]');
+      if (iconBtn && isValidSendBtn(iconBtn)) return iconBtn;
+    }
+    return allowStructural ? findSendButtonStructuralFallback() : null;
+  }
+
+  async function waitAndClickGeminiSend(inp = null, timeoutMs = 4500) {
+    if (SITE !== 'gemini') return clickSendButton();
+    const targetInp = inp || findPromptInput();
+    const initialText = String(targetInp?.value ?? targetInp?.textContent ?? '').trim();
+    const didSubmit = () => {
+      if (isModelStreaming()) return true;
+      const curInp = targetInp && targetInp.isConnected ? targetInp : findPromptInput();
+      if (!curInp) return true;
+      const cur = String(curInp.value ?? curInp.textContent ?? '').trim();
+      return initialText.length > 0 && cur.length === 0;
+    };
+
+    const deadline = Date.now() + timeoutMs;
+    let attempt = 0;
+    while (Date.now() < deadline) {
+      const btn = findGeminiSendButton({ allowStructural: attempt >= 3 });
+      if (btn) {
+        btn.click();
+        await sleepMs(320);
+        if (didSubmit()) return true;
+      }
+      attempt++;
+      await sleepMs(160);
+    }
+
+    // Final fallback: Enter key inside the focused composer
+    const curInp = targetInp && targetInp.isConnected ? targetInp : findPromptInput();
+    if (curInp && !isModelStreaming()) {
+      curInp.focus();
+      curInp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+      await sleepMs(300);
+      if (didSubmit()) return true;
+    }
+    return false;
   }
 
   function findPromptInput() {
@@ -374,32 +452,14 @@
       return false;
     }
 
-    const geminiSend = [
-      'gem-icon-button.send-button.submit:not(.stop) button:not([disabled]):not([aria-disabled="true"])',
-      'div[data-test-id="send-button-container"] gem-icon-button:not(.stop) button[aria-label="发送"]:not([disabled]):not([aria-disabled="true"])',
-      'div[data-test-id="send-button-container"] gem-icon-button:not(.stop) button[aria-label*="Send" i]:not([disabled]):not([aria-disabled="true"])',
-      'button[aria-label="发送"]:not([disabled]):not([aria-disabled="true"])',
-      'button[aria-label*="Send" i]:not([disabled]):not([aria-disabled="true"])',
-      'button[type="submit"]:not(.stop):not([disabled]):not([aria-disabled="true"])',
-      'button.send-button:not(.stop):not([disabled]):not([aria-disabled="true"])',
-    ];
-    for (const sel of geminiSend) {
-      const candidates = document.querySelectorAll(sel);
-      for (const btn of candidates) {
-        if (!isVisible(btn) || btn.closest('#agentdock-bridge-host')) continue;
-        if (btn.closest('.stop') || /stop|停止/i.test(btn.getAttribute('aria-label') || '')) continue;
-        btn.click();
-        return true;
-      }
-    }
-    const fallbackBtn = findSendButtonStructuralFallback();
-    if (fallbackBtn) {
-      fallbackBtn.click();
+    const btn = findGeminiSendButton({ allowStructural: true });
+    if (btn) {
+      btn.click();
       return true;
     }
     const input = findPromptInput();
-    if (input) {
-      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true }));
+    if (input && !isModelStreaming()) {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
       return true;
     }
     return false;
@@ -773,31 +833,8 @@
               };
               setTimeout(() => tryRunAiStudio(0), 180);
             } else {
-              // Wait for Gemini Web's gem-icon-button.send-button.submit (not .stop) to become active before clicking
-              const trySendGemini = attempt => {
-                const sendBtns = document.querySelectorAll(
-                  'gem-icon-button.send-button.submit:not(.stop) button:not([disabled]):not([aria-disabled="true"]), button[aria-label="发送"]:not([disabled]):not([aria-disabled="true"]), button[aria-label*="Send" i]:not([disabled]):not([aria-disabled="true"])'
-                );
-                for (const btn of sendBtns) {
-                  if (isVisible(btn) && !btn.closest('.stop') && !/stop|停止/i.test(btn.getAttribute('aria-label') || '')) {
-                    btn.click();
-                    return;
-                  }
-                }
-                if (attempt >= 3) {
-                  const fb = findSendButtonStructuralFallback();
-                  if (fb) {
-                    fb.click();
-                    return;
-                  }
-                }
-                if (attempt < 14) {
-                  setTimeout(() => trySendGemini(attempt + 1), 140);
-                } else {
-                  clickSendButton();
-                }
-              };
-              setTimeout(() => trySendGemini(0), 220);
+              // Wait for Gemini Web's Send button (Chinese "发送消息"/"发送" or English "Send") to become active & verify submission
+              setTimeout(() => { void waitAndClickGeminiSend(input, 4500); }, 220);
             }
           }
         } else {
@@ -1769,7 +1806,7 @@
     if (inp && setInputValue(inp, res.prompt)) {
       state.statusText = `已开启 Gemini 本机直连长程模式（${res.toolCount} 工具 · 无上限自动执行 · 免「允许」弹窗），正在发送启用指令...`;
       renderHud();
-      setTimeout(() => clickSendButton(), 280);
+      setTimeout(() => { void waitAndClickGeminiSend(inp, 4000); }, 280);
       return true;
     }
     await navigator.clipboard.writeText(res.prompt);
@@ -1865,16 +1902,22 @@
     renderHud();
     try {
       const stopBtn = findGeminiStopButton();
-      if (stopBtn) stopBtn.click();
-      await sleepMs(1400);
+      if (stopBtn) {
+        stopBtn.click();
+        // Wait for Gemini Web to actually finish aborting the active stream & hide the Stop button (often 1.5–4.5s)
+        await waitForCondition(() => !isModelStreaming(), 6500, 150);
+        await sleepMs(350);
+      }
       const inp = findPromptInput();
       if (inp) {
         setInputValue(inp, GEMINI_RETRY_PROMPT);
-        await sleepMs(300);
-        clickSendButton();
-        state.statusText = isAuto
-          ? '已自动恢复静默卡住的 Gemini 原生连接（单次保护），继续执行中...'
-          : '已手动停止并发送重试指令，继续执行中...';
+        await sleepMs(260);
+        const sent = await waitAndClickGeminiSend(inp, 4500);
+        state.statusText = sent
+          ? isAuto
+            ? '已自动恢复静默卡住的 Gemini 原生连接（单次保护），继续执行中...'
+            : '已手动停止并自动发出重试指令，继续执行中...'
+          : '已填入重试指令，但未检测到发送按钮激活，请手动点一次发送。';
       } else {
         await navigator.clipboard.writeText(GEMINI_RETRY_PROMPT).catch(() => {});
         state.statusText = '已点击停止；未找到输入框，重试话术已复制到剪贴板。';
