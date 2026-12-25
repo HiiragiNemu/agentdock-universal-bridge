@@ -129,3 +129,47 @@ test('AgentDockMcpClient falls back from localhost to 127.0.0.1 when IPv6 localh
   assert.deepEqual(seenUrls, ['http://localhost:8765/healthz', 'http://127.0.0.1:8765/healthz']);
   assert.equal(client.url, 'http://127.0.0.1:8765/mcp');
 });
+
+test('AgentDockMcpClient coalesces concurrent initialize() calls without clobbering sessionId', async t => {
+  let initCalls = 0;
+  let listCalls = 0;
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    if (body.method === 'initialize') {
+      initCalls++;
+      await new Promise(r => setTimeout(r, 40));
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': `sess-${initCalls}` });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26' } }));
+      return;
+    }
+    if (body.method === 'notifications/initialized') {
+      res.writeHead(202);
+      res.end();
+      return;
+    }
+    if (body.method === 'tools/list') {
+      listCalls++;
+      if (req.headers['mcp-session-id'] !== 'sess-1') {
+        res.writeHead(400);
+        res.end('stale session');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Mcp-Session-Id': 'sess-1' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { tools: [{ name: 'read_file' }] } }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const { port } = server.address();
+
+  const client = new AgentDockMcpClient({ url: `http://127.0.0.1:${port}/mcp`, token: 'tok' });
+  const results = await Promise.all(Array.from({ length: 10 }, () => client.listTools()));
+  assert.equal(initCalls, 1, '10 concurrent listTools() calls must coalesce to 1 initialize RPC');
+  assert.equal(listCalls, 10);
+  for (const r of results) assert.equal(r[0].name, 'read_file');
+});

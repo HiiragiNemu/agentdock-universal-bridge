@@ -21,10 +21,10 @@ async function sendBg(message) {
 
 const OS_LABELS = { windows: 'Windows', linux: 'Linux', macos: 'macOS' };
 
-async function refreshStatus() {
+async function refreshStatus(force = false) {
   try {
     setStatus('正在连接本机 AgentDock...', '');
-    const res = await sendBg({ type: 'PING_AND_LIST' });
+    const res = await sendBg({ type: 'PING_AND_LIST', force });
     const ver = res.health?.version ? `v${res.health.version}` : '在线';
     const osLabel = OS_LABELS[res.hostOs] || '';
     if (res.toolsError) {
@@ -61,7 +61,7 @@ async function init() {
         if (h1) h1.title = `Extension v${extVer}`;
       }
     } catch {}
-    await refreshStatus();
+    await refreshStatus(true);
   } catch (err) {
     setStatus(err.message, 'err');
   }
@@ -94,7 +94,7 @@ $('saveAndTestBtn').addEventListener('click', async () => {
         autoRecoverGeminiHang: $('autoRecoverGeminiHang').checked,
       },
     });
-    await refreshStatus();
+    await refreshStatus(true);
   } catch (err) {
     setStatus(`保存失败：${err.message}`, 'err');
   }

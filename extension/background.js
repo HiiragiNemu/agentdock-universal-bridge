@@ -29,6 +29,11 @@ let cachedHealth = null;
 let cachedTools = [];
 let executionHistory = [];
 let cachedPlatformOs = '';
+let inFlightPing = null;
+let inFlightPingKey = '';
+let lastPingAt = 0;
+let lastPingKey = '';
+let lastPingResult = null;
 
 // Browser platform (win | mac | linux | cros) used as a hint to pick Linux vs macOS shell rules.
 async function getPlatformOs() {
@@ -113,32 +118,59 @@ function pushHistory(entry) {
   }
 }
 
-async function pingAndList(cfg) {
-  const mcp = getClient(cfg);
-  const health = await mcp.healthz();
-  cachedHealth = health;
-
-  let tools = [];
-  let toolsError = null;
-  if (cfg.token && cfg.token.trim()) {
-    try {
-      tools = await mcp.listTools();
-      cachedTools = tools;
-    } catch (err) {
-      toolsError = err.message || String(err);
-    }
-  } else {
-    toolsError = `未填写 Bearer Token（请在扩展弹窗中粘贴：${TOKEN_SOURCE_HINT}）`;
+async function pingAndList(cfg, { force = false } = {}) {
+  const pingKey = `${cfg.mcpUrl}::${cfg.token}::${cfg.preset}::${cfg.hostOsOverride}`;
+  if (!force && lastPingResult && lastPingKey === pingKey && Date.now() - lastPingAt < 2500) {
+    return lastPingResult;
   }
-  return {
-    ok: true,
-    health,
-    toolCount: tools.length,
-    selectedToolCount: filterToolsByPreset(tools, cfg.preset).length,
-    toolsError,
-    hostOs: await getHostOs(tools, cfg.hostOsOverride),
-    tools: tools.map(t => ({ name: t.name, title: t.title || '', description: (t.description || '').slice(0, 140) })),
-  };
+  if (!force && inFlightPing && inFlightPingKey === pingKey) {
+    return inFlightPing;
+  }
+
+  const run = (async () => {
+    const mcp = getClient(cfg);
+    const health = await mcp.healthz();
+    cachedHealth = health;
+
+    let tools = [];
+    let toolsError = null;
+    if (cfg.token && cfg.token.trim()) {
+      try {
+        tools = await mcp.listTools();
+        cachedTools = tools;
+      } catch (err) {
+        toolsError = err.message || String(err);
+      }
+    } else {
+      toolsError = `未填写 Bearer Token（请在扩展弹窗中粘贴：${TOKEN_SOURCE_HINT}）`;
+    }
+    const result = {
+      ok: true,
+      health,
+      toolCount: tools.length,
+      selectedToolCount: filterToolsByPreset(tools, cfg.preset).length,
+      toolsError,
+      hostOs: await getHostOs(tools, cfg.hostOsOverride),
+      tools: tools.map(t => ({ name: t.name, title: t.title || '', description: (t.description || '').slice(0, 140) })),
+    };
+    if (!toolsError) {
+      lastPingResult = result;
+      lastPingKey = pingKey;
+      lastPingAt = Date.now();
+    }
+    return result;
+  })();
+
+  inFlightPing = run;
+  inFlightPingKey = pingKey;
+  try {
+    return await run;
+  } finally {
+    if (inFlightPing === run) {
+      inFlightPing = null;
+      inFlightPingKey = '';
+    }
+  }
 }
 
 async function ensureTools(cfg) {
@@ -243,6 +275,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       await chrome.storage.local.set(next);
       client = null;
       cachedTools = [];
+      inFlightPing = null;
+      inFlightPingKey = '';
+      lastPingResult = null;
+      lastPingKey = '';
+      lastPingAt = 0;
       return { ok: true, config: next };
     }
 
@@ -298,7 +335,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
 
     if (type === 'PING_AND_LIST') {
-      return await pingAndList(cfg);
+      return await pingAndList(cfg, { force: Boolean(message.force) });
     }
 
     if (type === 'GET_AI_STUDIO_JSON') {

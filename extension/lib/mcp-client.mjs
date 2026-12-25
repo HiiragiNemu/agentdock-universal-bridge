@@ -87,6 +87,7 @@ export class AgentDockMcpClient {
     this.sessionId = null;
     this.nextId = 1;
     this.initialized = false;
+    this._initPromise = null;
   }
 
   _headers(extra = {}) {
@@ -168,29 +169,39 @@ export class AgentDockMcpClient {
 
   async initialize(force = false) {
     if (this.initialized && !force) return;
-    this.sessionId = null;
-    const { data } = await this._postRpc({
-      jsonrpc: '2.0',
-      id: this.nextId++,
-      method: 'initialize',
-      params: {
-        protocolVersion: MCP_PROTOCOL_VERSION,
-        capabilities: {},
-        clientInfo: { name: 'agentdock-universal-bridge', version: '1.6.0' },
-      },
-    });
-    // Send notifications/initialized (best effort)
-    try {
-      await this._postRpc({
+    if (this._initPromise && !force) return this._initPromise;
+    const run = (async () => {
+      this.initialized = false;
+      this.sessionId = null;
+      const { data } = await this._postRpc({
         jsonrpc: '2.0',
-        method: 'notifications/initialized',
-        params: {},
+        id: this.nextId++,
+        method: 'initialize',
+        params: {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          capabilities: {},
+          clientInfo: { name: 'agentdock-universal-bridge', version: '1.6.1' },
+        },
       });
-    } catch {
-      // Some stateless MCP endpoints do not require initialized notification
+      // Send notifications/initialized (best effort)
+      try {
+        await this._postRpc({
+          jsonrpc: '2.0',
+          method: 'notifications/initialized',
+          params: {},
+        });
+      } catch {
+        // Some stateless MCP endpoints do not require initialized notification
+      }
+      this.initialized = true;
+      return data?.result || {};
+    })();
+    this._initPromise = run;
+    try {
+      return await run;
+    } finally {
+      if (this._initPromise === run) this._initPromise = null;
     }
-    this.initialized = true;
-    return data?.result || {};
   }
 
   async _requestWithSessionRetry(method, params = {}) {

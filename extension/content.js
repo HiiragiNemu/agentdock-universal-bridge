@@ -55,6 +55,10 @@
     watcherTimerId: null,
     autoSteps: 0,
     busy: false,
+    busyStartedAt: 0,
+    busyToolLabel: '',
+    busyItemId: '',
+    busyTickerId: null,
     mounting: false,
     aiStudioBridgeMode: '', // 'system' | 'native' | ''
     aiStudioFnActive: false,
@@ -122,6 +126,10 @@
     if (state.navBootstrapTimer) {
       clearTimeout(state.navBootstrapTimer);
       state.navBootstrapTimer = null;
+    }
+    if (state.busyTickerId) {
+      clearInterval(state.busyTickerId);
+      state.busyTickerId = null;
     }
     try { lifecycleAc.abort(); } catch {}
     if (storageChangeListener) {
@@ -352,8 +360,8 @@
     }
     if (
       SITE === 'gemini' &&
-      /^\/(?:u\/\d+\/)?app\/?$/i.test(startedPath) &&
-      /^\/(?:u\/\d+\/)?app\/[^/]+/i.test(currentPath)
+      /^\/(?:u\/\d+\/)?(?:app\/?)?$/i.test(startedPath) &&
+      /^\/(?:u\/\d+\/)?app(?:\/[^/]+)?\/?$/i.test(currentPath)
     ) {
       return true;
     }
@@ -639,7 +647,9 @@
           q.querySelector(
             '[data-doc-chip-title*="agentdock-本机直连" i], [data-chip-raw-text*="agentdock-本机直连" i]'
           )
-        ) || (q.textContent || '').includes('【本机协作格式约定】')
+        ) ||
+        (q.textContent || '').toLowerCase().includes('agentdock-本机直连') ||
+        (q.textContent || '').includes('【本机协作格式约定】')
     );
     return !hasDirectSkillChip;
   }
@@ -875,7 +885,7 @@
       return;
     }
 
-    state.busy = true;
+    startBusyState(item.calls.map(c => c.tool).join(' + '), item.id);
     const startedPath = item.originPath || location.pathname;
     const startedNavGen = typeof item.originNavGen === 'number' ? item.originNavGen : state.navGeneration;
     const sourceEl = item.sourceEl || null;
@@ -1059,7 +1069,7 @@
     } catch (err) {
       state.statusText = `执行失败：${err.message}`;
     } finally {
-      state.busy = false;
+      stopBusyState();
       renderHud();
       // Drain remaining queued calls only when we did NOT just trigger a new model turn (avoid colliding with streaming!)
       const justSubmittedFencedTurn = item.kind === 'fenced' && state.autoSubmit && submittedToChat;
@@ -1676,9 +1686,9 @@
     void mountAiStudioTools({ enableAutoRun: true, isAuto: true });
   }
 
-  async function pingHost() {
+  async function pingHost(force = false) {
     try {
-      const res = await sendBg({ type: 'PING_AND_LIST' });
+      const res = await sendBg({ type: 'PING_AND_LIST', force: Boolean(force) });
       state.connected = Boolean(res.health?.ok);
       state.version = res.health?.version || '';
       state.toolCount = res.toolCount || 0;
@@ -1719,6 +1729,9 @@
       [data-agentdock-compact]:not([data-agentdock-expanded="1"]) {
         position: relative !important;
         display: block !important;
+        width: 100% !important;
+        max-width: 100% !important;
+        min-width: 0 !important;
         height: 36px !important;
         max-height: 36px !important;
         min-height: 36px !important;
@@ -1729,35 +1742,49 @@
         cursor: pointer !important;
         box-sizing: border-box !important;
       }
+      [data-agentdock-compact="result"]:not([data-agentdock-expanded="1"]) {
+        width: fit-content !important;
+        max-width: 100% !important;
+        margin-inline-start: auto !important;
+        background: transparent !important;
+        border: 0 !important;
+        box-shadow: none !important;
+      }
       [data-agentdock-compact]:not([data-agentdock-expanded="1"]) > * {
         display: none !important;
       }
       [data-agentdock-compact]:not([data-agentdock-expanded="1"])::before {
         content: attr(data-agentdock-summary);
-        position: absolute;
-        inset: 0;
-        display: flex;
-        align-items: center;
-        padding: 0 12px;
-        font-size: 12px;
-        font-weight: 500;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
-        color: #9ecbff;
-        background: rgba(22, 27, 34, 0.92);
-        border: 1px solid rgba(56, 139, 253, 0.35);
-        border-radius: 10px;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        z-index: 2;
+        display: block !important;
+        width: 100% !important;
+        max-width: 100% !important;
+        height: 36px !important;
+        line-height: 34px !important;
+        padding: 0 12px !important;
+        box-sizing: border-box !important;
+        font-size: 12px !important;
+        font-weight: 500 !important;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif !important;
+        color: #9ecbff !important;
+        background: rgba(22, 27, 34, 0.92) !important;
+        border: 1px solid rgba(56, 139, 253, 0.35) !important;
+        border-radius: 10px !important;
+        white-space: nowrap !important;
+        overflow: hidden !important;
+        text-overflow: ellipsis !important;
+        user-select: none !important;
+      }
+      [data-agentdock-compact="result"]:not([data-agentdock-expanded="1"])::before {
+        width: auto !important;
       }
       [data-agentdock-compact="call"]:not([data-agentdock-expanded="1"])::before {
-        color: #7ee787;
-        border-color: rgba(63, 185, 80, 0.35);
+        color: #7ee787 !important;
+        border-color: rgba(63, 185, 80, 0.35) !important;
       }
       [data-agentdock-compact][data-agentdock-expanded="1"]::before {
         content: attr(data-agentdock-expanded-label);
         display: block;
+        max-width: 100%;
         padding: 4px 10px;
         margin-bottom: 6px;
         font-size: 11px;
@@ -1765,6 +1792,10 @@
         background: rgba(22, 27, 34, 0.85);
         border: 1px solid rgba(139, 148, 158, 0.25);
         border-radius: 8px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        user-select: none;
         cursor: pointer;
       }
     `;
@@ -1814,21 +1845,36 @@
       const target =
         turn.querySelector('.user-query-bubble-with-background, .query-content, .query-text') || turn;
       if (target.dataset.agentdockCompact) continue;
+      const summary = `⚡ 已自动回传本机结果：${label}  ·  点击展开`;
       target.dataset.agentdockCompact = 'result';
-      target.dataset.agentdockSummary = `⚡ 已自动回传本机结果：${label}  ·  点击展开`;
+      target.dataset.agentdockSummary = summary;
       target.dataset.agentdockExpandedLabel = `▼ 本机回传原文（${label}）· 点击标题栏收起`;
+      target.title = summary;
       attachToggle(target);
     }
 
     // 2. Collapse completed agentdock-tool JSON code blocks in model responses with brief argument preview
     if (!isModelStreaming()) {
+      const nativeMcpOnlyChat = isGeminiNativeMcpOnlyChat();
       const blocks = document.querySelectorAll('model-response code-block, ms-code-block');
       for (const blk of blocks) {
         if (blk.dataset.agentdockCompact || isInsideUserTurn(blk)) continue;
+        if (
+          blk.closest(
+            'ms-function-call-chunk, ms-applet-function-call-chunk, ms-thought-chunk, .thought-container, model-thoughts, .thoughts-container, .thoughts-content, [data-test-id*="thought" i]'
+          )
+        ) continue;
         const codeEl = blk.querySelector('pre code, code');
         if (!codeEl) continue;
         const raw = (codeEl.textContent || '').trim();
         if (!raw.startsWith('{') && !raw.startsWith('[')) continue;
+        if (nativeMcpOnlyChat) {
+          const headerText = (
+            blk.querySelector('.title-text, mat-panel-title, .code-block-decoration, .header, header, .language')?.textContent || ''
+          ).toLowerCase();
+          const langAttr = `${blk.className || ''} ${codeEl.className || ''} ${blk.getAttribute('language') || ''}`.toLowerCase();
+          if (!headerText.includes('agentdock-tool') && !langAttr.includes('agentdock-tool')) continue;
+        }
         const calls = parseToolBlockJson(raw);
         if (!calls) continue;
         const allKnown = state.knownTools.size === 0 || calls.every(c => state.knownTools.has(c.tool));
@@ -1840,9 +1886,11 @@
           return shortHint ? `${c.tool} (${shortHint}${String(hint).length > 48 ? '…' : ''})` : c.tool;
         };
         const names = calls.map(summarizeCall).join(' + ');
+        const summary = `🔧 本机工具：${names}  ·  点击查看 JSON`;
         blk.dataset.agentdockCompact = 'call';
-        blk.dataset.agentdockSummary = `🔧 本机工具：${names}  ·  点击查看 JSON`;
+        blk.dataset.agentdockSummary = summary;
         blk.dataset.agentdockExpandedLabel = `▼ 本机工具调用参数（${names}）· 点击标题栏收起`;
+        blk.title = summary;
         attachToggle(blk);
       }
     }
@@ -1875,14 +1923,23 @@
     .full-btn { width: 100%; padding: 8px 10px; font-weight: 600; }
     .dot { width: 8px; height: 8px; border-radius: 50%; background: #6e7681; flex-shrink: 0; }
     .dot.ok { background: #3fb950; box-shadow: 0 0 8px #3fb95099; }
+    .dot.busy { background: #58a6ff; box-shadow: 0 0 8px #58a6ffaa; animation: adPulse 1.2s ease-in-out infinite; }
     .dot.warn { background: #d29922; }
     .dot.err { background: #f85149; }
+    @keyframes adPulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.85); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .dot.busy { animation: none; }
+    }
     .count {
       background: #1f6feb; color: #fff; border-radius: 999px;
       padding: 1px 6px; font-size: 11px;
     }
     .panel {
       width: 368px; max-height: 78vh; overflow-y: auto;
+      overscroll-behavior: contain; scrollbar-gutter: stable;
       background: rgba(13, 17, 23, 0.96); color: #e6edf3;
       border: 1px solid #30363d; border-radius: 14px;
       box-shadow: 0 12px 36px rgba(0,0,0,0.55);
@@ -1914,12 +1971,20 @@
       background: #161b22; border: 1px solid #388bfd66; border-radius: 9px;
       padding: 9px; display: flex; flex-direction: column; gap: 6px;
     }
+    .pending-card.running {
+      border-color: #58a6ff;
+      background: rgba(31, 111, 235, 0.12);
+    }
+    .running-badge {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 11px; font-weight: 600; color: #79c0ff;
+    }
     .pending-card pre {
       margin: 0; background: #0d1117; border: 1px solid #21262d; border-radius: 6px;
       padding: 6px; max-height: 110px; overflow: auto; font-size: 11px; color: #79c0ff;
       white-space: pre-wrap; word-break: break-all;
     }
-    .hist { display: flex; flex-direction: column; gap: 4px; max-height: 150px; overflow-y: auto; }
+    .hist { display: flex; flex-direction: column; gap: 4px; max-height: 150px; overflow-y: auto; overscroll-behavior: contain; }
     .hist-item {
       background: #161b22; border: 1px solid #21262d; border-radius: 7px;
       padding: 6px 8px; font-size: 11px;
@@ -1936,6 +2001,51 @@
 
   function esc(str) {
     return String(str || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  function formatElapsedShort(ms) {
+    const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+    if (totalSec < 60) return `${totalSec}s`;
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${mins}m ${String(secs).padStart(2, '0')}s`;
+  }
+
+  function updateBusyTimerInPlace() {
+    if (!state.busy || !state.busyStartedAt) return;
+    const text = formatElapsedShort(Date.now() - state.busyStartedAt);
+    const pillEl = shadow.getElementById('ad-busy-elapsed');
+    if (pillEl) pillEl.textContent = text;
+    const cardEl = shadow.getElementById('ad-busy-card-elapsed');
+    if (cardEl) cardEl.textContent = text;
+    const statusEl = shadow.getElementById('ad-busy-status-elapsed');
+    if (statusEl) statusEl.textContent = text;
+  }
+
+  function startBusyState(toolLabel, itemId = '') {
+    state.busy = true;
+    state.busyStartedAt = Date.now();
+    state.busyToolLabel = String(toolLabel || '').trim();
+    state.busyItemId = String(itemId || '');
+    if (state.busyTickerId) clearInterval(state.busyTickerId);
+    state.busyTickerId = setInterval(() => {
+      if (selfDestructIfOrphaned() || !state.busy) {
+        stopBusyState();
+        return;
+      }
+      updateBusyTimerInPlace();
+    }, 1000);
+  }
+
+  function stopBusyState() {
+    state.busy = false;
+    state.busyStartedAt = 0;
+    state.busyToolLabel = '';
+    state.busyItemId = '';
+    if (state.busyTickerId) {
+      clearInterval(state.busyTickerId);
+      state.busyTickerId = null;
+    }
   }
 
   // Gemini normalizes Skill names into lowercase hyphenated slugs ("AgentDock 本机直连" -> "agentdock-本机直连").
@@ -2246,7 +2356,7 @@
       state.navGeneration === startedNavGen &&
       isSameConversationPath(startedPath, location.pathname);
 
-    state.busy = true;
+    startBusyState('恢复原生连接', '');
     state.geminiConnectingSince = 0;
     state.geminiLastSnapshotHash = '';
     state.geminiStuckAlerted = false;
@@ -2291,7 +2401,7 @@
       state.statusText = `恢复失败：${err.message}`;
       return false;
     } finally {
-      state.busy = false;
+      stopBusyState();
       renderHud();
     }
   }
@@ -2531,11 +2641,15 @@
     const geminiSkillsActive = SITE === 'gemini' && (isGeminiSkillEditorOpen() || isGeminiSkillsPage());
     const unmountedBlankNewChat = SITE === 'aistudio' && !aiReady && !hasTurns;
     const riskyNativeFc = SITE === 'aistudio' && !sysReady && isAiStudioNativeFcOn();
+    const busyElapsedText = state.busy && state.busyStartedAt ? formatElapsedShort(Date.now() - state.busyStartedAt) : '0s';
+    const queuedWaitingCount = state.pendingQueue.filter(p => !(state.busy && p.id === state.busyItemId)).length;
     const dotClass = !state.connected || state.lastMountError
       ? 'err'
-      : !state.hasToken || state.toolCount === 0 || unmountedBlankNewChat || riskyNativeFc || state.lastSawThoughtSigError || state.geminiStuckAlerted
-        ? 'warn'
-        : 'ok';
+      : state.busy
+        ? 'busy'
+        : !state.hasToken || state.toolCount === 0 || unmountedBlankNewChat || riskyNativeFc || state.lastSawThoughtSigError || state.geminiStuckAlerted
+          ? 'warn'
+          : 'ok';
 
     if (!state.expanded) {
       const pausedWithWork = state.halted && (state.pendingQueue.length > 0 || state.haltReason === 'loop' || state.haltReason === 'manual');
@@ -2548,6 +2662,9 @@
         state.hasToken &&
         state.toolCount > 0 &&
         (!aiReady || Boolean(state.lastMountError));
+      const busyShortTool = state.busyToolLabel
+        ? (state.busyToolLabel.length > 22 ? `${state.busyToolLabel.slice(0, 21)}…` : state.busyToolLabel)
+        : '执行本机工具中';
       const pillLabel = state.contextInvalidated
         ? '🔄 扩展已更新，请刷新本页'
         : state.legacyZombieDetected
@@ -2555,7 +2672,7 @@
           : !state.connected
             ? 'AgentDock 离线'
             : state.busy
-              ? `⏳ 执行本机工具中${state.autoSteps > 0 ? ` · 第 ${state.autoSteps + 1} 步` : ''}...`
+              ? `⏳ ${esc(busyShortTool)}${state.autoSteps > 0 && state.busyItemId ? ` · 第 ${state.autoSteps + 1} 步` : ''} · <span id="ad-busy-elapsed">${busyElapsedText}</span>`
               : geminiStuck
             ? '⚠️ Gemini 原生连接卡住'
             : pausedWithWork
@@ -2583,7 +2700,7 @@
           ${!state.contextInvalidated && !state.legacyZombieDetected && !geminiStuck && pausedWithWork ? '<button class="pill-action" id="resumeBtn">▶ 继续执行</button>' : ''}
           ${!state.contextInvalidated && !state.legacyZombieDetected && needMount ? `<button class="pill-action" id="quickMountBtn" ${state.mounting ? 'disabled' : ''}>${state.mounting ? '接入中...' : '⚡ 一键接入'}</button>` : ''}
           ${!state.contextInvalidated && !state.legacyZombieDetected && SITE === 'gemini' && geminiSkillsActive && state.hasToken && !pausedWithWork && !geminiStuck ? `<button class="pill-action" id="quickFillSkillBtn" ${state.mounting ? 'disabled' : ''}>${state.mounting ? '创建中...' : '✨ 一键创建技能'}</button>` : ''}
-          ${!state.contextInvalidated && !state.legacyZombieDetected && !pausedWithWork && !geminiStuck && state.pendingQueue.length > 0 ? `<span class="count">${state.pendingQueue.length}</span>` : ''}
+          ${!state.contextInvalidated && !state.legacyZombieDetected && !pausedWithWork && !geminiStuck && queuedWaitingCount > 0 ? `<span class="count">${queuedWaitingCount}</span>` : ''}
         </div>
       `;
       shadow.getElementById('reloadPageBtn')?.addEventListener('click', e => {
@@ -2613,21 +2730,33 @@
       return;
     }
 
+    const hasActiveRunningCard = Boolean(state.busy && state.busyItemId && state.pendingQueue.some(p => p.id === state.busyItemId));
+    const pendingHeaderLabel = hasActiveRunningCard
+      ? queuedWaitingCount > 0
+        ? `正在执行 1 · 排队 ${queuedWaitingCount}`
+        : '正在执行本机工具'
+      : `待执行本机工具 (${state.pendingQueue.length})`;
+
     const pendingHtml = state.pendingQueue
-      .map(
-        (item, idx) => `
-      <div class="pending-card">
+      .map((item, idx) => {
+        const isRunning = Boolean(state.busy && item.id === state.busyItemId);
+        return `
+      <div class="pending-card${isRunning ? ' running' : ''}">
         <div class="row">
-          <strong>⚡ ${esc(item.calls.map(c => c.tool).join(' + '))}</strong>
-          <span style="color:#8b949e;font-size:11px;">${item.kind === 'function-call' ? 'Function Call' : 'Tool Block'}</span>
+          <strong>${isRunning ? '⏳' : '⚡'} ${esc(item.calls.map(c => c.tool).join(' + '))}</strong>
+          ${
+            isRunning
+              ? `<span class="running-badge">运行中 · <span id="ad-busy-card-elapsed">${busyElapsedText}</span></span>`
+              : `<span style="color:#8b949e;font-size:11px;">${item.kind === 'function-call' ? 'Function Call' : 'Tool Block'}</span>`
+          }
         </div>
         <pre>${esc(JSON.stringify(item.calls.map(({ tool, arguments: a }) => ({ tool, arguments: a })), null, 2))}</pre>
         <div class="row">
-          <button class="primary small" data-exec="${idx}" ${state.busy ? 'disabled' : ''}>执行并回传结果</button>
-          <button class="small" data-skip="${idx}">忽略</button>
+          <button class="primary small" data-exec="${idx}" ${state.busy ? 'disabled' : ''}>${isRunning ? '⏳ 本机执行中...' : '执行并回传结果'}</button>
+          ${isRunning ? '' : `<button class="small" data-skip="${idx}">忽略</button>`}
         </div>
-      </div>`
-      )
+      </div>`;
+      })
       .join('');
 
     const histHtml = state.history
@@ -2705,7 +2834,7 @@
           </div>
         </div>
 
-        <div class="status">${esc(state.statusText)}</div>
+        <div class="status">${esc(state.statusText)}${state.busy ? `（已耗时 <span id="ad-busy-status-elapsed">${busyElapsedText}</span>）` : ''}</div>
         ${uiHealthLine}
         ${state.contextInvalidated ? '<button class="primary full-btn" id="reloadPanelBtn">🔄 刷新本页以加载新版扩展</button>' : ''}
         ${!state.contextInvalidated && state.legacyZombieDetected ? '<div class="pending-card" style="border-color:#f8514988;color:#ffa198;"><strong>⚠️ 检测到本标签页仍残留旧版扩展定时脚本</strong><div style="font-size:11px;line-height:1.45;color:#e6edf3;">Chrome 刷新扩展不会停止旧版在已打开标签页里创建的后台定时器（可能导致旧版继续自动停止/发重试）。请点击下方按钮或按一次 F5 彻底清除，以后升级将全自动静默回收。</div><button class="danger full-btn" id="reloadPanelBtn">🔄 立即刷新本页彻底清除旧版残留</button></div>' : ''}
@@ -2728,7 +2857,7 @@
           <button id="scanNowBtn">🔍 扫描当前回复</button>
         </div>
 
-        ${state.pendingQueue.length > 0 ? `<div class="row"><div class="section-title">待执行本机工具 (${state.pendingQueue.length})</div><button class="small" id="clearQueueBtn">清空队列</button></div>${pendingHtml}` : ''}
+        ${state.pendingQueue.length > 0 ? `<div class="row"><div class="section-title">${pendingHeaderLabel}</div>${queuedWaitingCount > 0 ? '<button class="small" id="clearQueueBtn">清空队列</button>' : ''}</div>${pendingHtml}` : ''}
 
         ${histHtml ? `<div class="section-title">最近执行记录</div><div class="hist">${histHtml}</div>` : ''}
       </div>
@@ -2739,7 +2868,7 @@
       state.expanded = false;
       renderHud();
     });
-    shadow.getElementById('refreshBtn')?.addEventListener('click', () => void pingHost());
+    shadow.getElementById('refreshBtn')?.addEventListener('click', () => void pingHost(true));
     shadow.getElementById('mountAiStudioBtn')?.addEventListener('click', () => {
       void mountAiStudioTools({ enableAutoRun: true, isAuto: false });
     });
@@ -2867,7 +2996,9 @@
     });
 
     shadow.getElementById('clearQueueBtn')?.addEventListener('click', () => {
-      state.pendingQueue = [];
+      state.pendingQueue = state.busy && state.busyItemId
+        ? state.pendingQueue.filter(p => p.id === state.busyItemId)
+        : [];
       state.statusText = '已清空待执行队列。';
       renderHud();
     });
