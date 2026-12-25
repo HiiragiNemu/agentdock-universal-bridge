@@ -17,7 +17,7 @@ const DEFAULT_CONFIG = {
   autoSubmit: true,
   autoAttachAiStudio: true,
   autoApproveGeminiMcp: true,
-  autoRecoverGeminiHang: false, // Opt-in only: never auto-stop or inject retry messages during long local commands / deep thinking
+  autoRecoverGeminiHang: true, // Smart native @Agentdock hang recovery (only fires on dead-frozen "正在连接 Agentdock" >=65s with zero DOM change & not thinking)
   maxAutoSteps: 0, // 0 = unlimited for long-horizon tasks (only manual stop or 5x identical stuck loop pauses)
   maxOutputChars: 16000,
 };
@@ -54,6 +54,7 @@ async function loadConfig() {
     'autoStepsCapV2',
     'autoStepsCapV3',
     'hangRecoverOptInV1',
+    'nativeFirstV2',
   ]);
   // v1.2.0 migration: default to 0 (unlimited steps for long-horizon tasks; smart stuck-loop guard replaces low step caps).
   if (!stored.autoStepsCapV3) {
@@ -62,15 +63,16 @@ async function loadConfig() {
     }
     await chrome.storage.local.set({ maxAutoSteps: stored.maxAutoSteps, autoStepsCapV3: true });
   }
-  // v1.5.1 migration: autoRecoverGeminiHang is strictly opt-in (default OFF) so legitimate long-running local tools
-  // or silent deep thinking are never interrupted or spammed with unsolicited retry prompts.
-  if (!stored.hangRecoverOptInV1) {
-    stored.autoRecoverGeminiHang = false;
-    await chrome.storage.local.set({ autoRecoverGeminiHang: false, hangRecoverOptInV1: true });
+  // v1.6.0 migration: restore smart native @Agentdock hang recovery ON by default (now paired with <=25s
+  // proxy command yield, strict thinking-state exclusion, conversation-lock guard, and verified auto-send).
+  if (!stored.nativeFirstV2) {
+    stored.autoRecoverGeminiHang = true;
+    await chrome.storage.local.set({ autoRecoverGeminiHang: true, nativeFirstV2: true });
   }
   delete stored.autoStepsCapV2;
   delete stored.autoStepsCapV3;
   delete stored.hangRecoverOptInV1;
+  delete stored.nativeFirstV2;
   return { ...DEFAULT_CONFIG, ...stored };
 }
 

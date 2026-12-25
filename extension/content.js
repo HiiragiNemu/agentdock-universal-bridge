@@ -29,11 +29,14 @@
     autoSubmit: true,
     autoAttachAiStudio: true,
     autoApproveGeminiMcp: true,
-    autoRecoverGeminiHang: false,
+    autoRecoverGeminiHang: true,
     legacyZombieDetected: LEGACY_ZOMBIE_DETECTED,
     maxAutoSteps: 0, // 0 = unlimited for long-horizon automation
     haltReason: '', // 'manual' | 'loop' | 'cap'
     lastRealUserTurnCount: 0,
+    navGeneration: 0,
+    navBootstrappedUntil: Date.now() + 2500,
+    navBootstrapTimer: null,
     repeatSignature: '',
     repeatStreak: 0,
     knownTools: new Set(),
@@ -115,6 +118,10 @@
     if (bootstrapTimer) {
       clearTimeout(bootstrapTimer);
       bootstrapTimer = null;
+    }
+    if (state.navBootstrapTimer) {
+      clearTimeout(state.navBootstrapTimer);
+      state.navBootstrapTimer = null;
     }
     try { lifecycleAc.abort(); } catch {}
     if (storageChangeListener) {
@@ -333,8 +340,30 @@
     return allowStructural ? findSendButtonStructuralFallback() : null;
   }
 
-  async function waitAndClickGeminiSend(inp = null, timeoutMs = 6000) {
+  function isSameConversationPath(startedPath, currentPath) {
+    if (currentPath === startedPath) return true;
+    if (
+      SITE === 'aistudio' &&
+      /\/prompts\/new_chat\b/i.test(startedPath) &&
+      /\/prompts\/[^/]+$/i.test(currentPath) &&
+      !/\/prompts\/new_chat\b/i.test(currentPath)
+    ) {
+      return true;
+    }
+    if (
+      SITE === 'gemini' &&
+      /^\/(?:u\/\d+\/)?app\/?$/i.test(startedPath) &&
+      /^\/(?:u\/\d+\/)?app\/[^/]+/i.test(currentPath)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  async function waitAndClickGeminiSend(inp = null, timeoutMs = 6000, guardFn = null) {
     if (SITE !== 'gemini') return clickSendButton();
+    const canProceed = () => !selfDestructIfOrphaned() && (typeof guardFn !== 'function' || Boolean(guardFn()));
+    if (!canProceed()) return false;
     const targetInp = inp || findPromptInput();
     const initialText = String(targetInp?.value ?? targetInp?.textContent ?? '').trim();
     const didSubmit = clickedBtn => {
@@ -352,7 +381,7 @@
     let attempt = 0;
     let clicks = 0;
     while (Date.now() < deadline && clicks < 3) {
-      if (selfDestructIfOrphaned()) return false;
+      if (!canProceed()) return false;
       const btn = findGeminiSendButton({ allowStructural: attempt >= 3 });
       if (btn) {
         // Live Gemini Web mounts [data-test-id="send-button-container"] with an Angular enter animation
@@ -363,14 +392,16 @@
           await sleepMs(140);
           continue;
         }
+        if (!canProceed()) return false;
         clicks++;
         btn.click();
         // Verify submission over 850ms: if .ql-editor clears, send button unmounts, or streaming starts, return immediately!
-        const verified = await waitForCondition(() => didSubmit(btn), 850, 120);
+        const verified = await waitForCondition(() => !canProceed() || didSubmit(btn), 850, 120);
+        if (!canProceed()) return false;
         if (verified) return true;
         // Click was swallowed (e.g., Quill still syncing ngModel): re-dispatch input event once before next click
         const curInp = targetInp && targetInp.isConnected ? targetInp : findPromptInput();
-        if (curInp && !isModelStreaming()) {
+        if (curInp && !isModelStreaming() && canProceed()) {
           curInp.focus();
           try {
             curInp.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: '' }));
@@ -385,13 +416,13 @@
 
     // Final fallback: Enter key inside the focused composer (only if text is still stranded)
     const curInp = targetInp && targetInp.isConnected ? targetInp : findPromptInput();
-    if (curInp && !isModelStreaming() && !didSubmit(null)) {
+    if (curInp && !isModelStreaming() && canProceed() && !didSubmit(null)) {
       curInp.focus();
       curInp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
-      const verified = await waitForCondition(() => didSubmit(null), 600, 120);
-      return Boolean(verified);
+      const verified = await waitForCondition(() => !canProceed() || didSubmit(null), 600, 120);
+      return Boolean(verified && canProceed());
     }
-    return true;
+    return canProceed();
   }
 
   function findPromptInput() {
@@ -590,9 +621,33 @@
     }
   }
 
+  function isGeminiNativeMcpOnlyChat() {
+    if (SITE !== 'gemini') return false;
+    const queries = [...document.querySelectorAll('user-query')];
+    if (queries.length === 0) return false;
+    const hasNativeChip = queries.some(q =>
+      Boolean(
+        q.querySelector(
+          'span[data-mention-tool-name^="custom_mcp__"], span[data-at-mention-chip="true"][data-mention-tool-name*="custom_mcp"]'
+        )
+      )
+    );
+    if (!hasNativeChip) return false;
+    const hasDirectSkillChip = queries.some(
+      q =>
+        Boolean(
+          q.querySelector(
+            '[data-doc-chip-title*="agentdock-本机直连" i], [data-chip-raw-text*="agentdock-本机直连" i]'
+          )
+        ) || (q.textContent || '').includes('【本机协作格式约定】')
+    );
+    return !hasDirectSkillChip;
+  }
+
   function scanForToolCalls(bootstrapOnly = false) {
     if (selfDestructIfOrphaned()) return;
     if (!bootstrapOnly && !isCurrentPageEligible()) return;
+    if (!bootstrapOnly && Date.now() < state.navBootstrappedUntil) return;
     if (isModelStreaming()) {
       // Retry shortly after streaming ends even if the Stop button hides via attribute change only.
       if (!bootstrapOnly && !state.streamRetryTimer) {
@@ -615,7 +670,8 @@
 
     // Detect if the user sent a brand-new real message (not an <agentdock_result> auto-reply):
     // automatically reset consecutive auto-step counter & lift cap-induced pause regardless of how they sent it!
-    const realUserTurns = [...document.querySelectorAll('[data-turn-role="User"], user-query')].filter(
+    const allUserTurns = [...document.querySelectorAll('[data-turn-role="User"], user-query')];
+    const realUserTurns = allUserTurns.filter(
       el => !String(el.textContent || '').includes('<agentdock_result')
     ).length;
     if (bootstrapOnly) {
@@ -635,8 +691,23 @@
       }
     }
 
+    // Only execute fenced tool calls from the VERY LAST model response turn (and NEVER if a user turn follows it).
+    // Prevents re-executing abandoned historical code blocks after switching chats in SPA navigation!
+    const allModelTurns = [...document.querySelectorAll(
+      SITE === 'aistudio' ? '[data-turn-role="Model"]' : 'model-response, .response-container, [data-test-id="model-response"]'
+    )];
+    const lastModelTurn = allModelTurns.length > 0 ? allModelTurns[allModelTurns.length - 1] : null;
+    const lastUserTurn = allUserTurns.length > 0 ? allUserTurns[allUserTurns.length - 1] : null;
+    const hasUserAfterLastModel = Boolean(
+      lastModelTurn &&
+      lastUserTurn &&
+      (lastModelTurn.compareDocumentPosition(lastUserTurn) & Node.DOCUMENT_POSITION_FOLLOWING)
+    );
+    const nativeMcpOnlyChat = !bootstrapOnly && isGeminiNativeMcpOnlyChat();
+
     const batchFencedCalls = [];
     const batchFencedHashes = [];
+    let batchSourceEl = null;
     for (const codeEl of codeNodes) {
       if (isInsideUserTurn(codeEl)) continue;
       // Skip AI Studio native function-call argument blocks and private Thought accordion drafts (both AI Studio & Gemini Web)!
@@ -676,14 +747,26 @@
       if (hasSeenOnNode(blockContainer, hash)) continue;
       markSeenOnNode(blockContainer, hash);
 
-      if (!bootstrapOnly) {
-        batchFencedCalls.push(...calls);
-        batchFencedHashes.push(hash);
-      }
+      if (bootstrapOnly) continue;
+      // Never re-execute blocks in older turns or after a newer user message has already been sent!
+      if (lastModelTurn && (!lastModelTurn.contains(codeEl) || hasUserAfterLastModel)) continue;
+      // Pure native @Agentdock conversations must NEVER be polluted by stray untagged JSON code blocks.
+      if (nativeMcpOnlyChat && !hasLangTag) continue;
+
+      batchFencedCalls.push(...calls);
+      batchFencedHashes.push(hash);
+      batchSourceEl = lastModelTurn || blockContainer;
     }
     if (batchFencedCalls.length > 0) {
       const batchId = `${batchFencedHashes[0]}-${state.nextItemSeq++}`;
-      state.pendingQueue.push({ id: batchId, kind: 'fenced', calls: batchFencedCalls });
+      state.pendingQueue.push({
+        id: batchId,
+        kind: 'fenced',
+        calls: batchFencedCalls,
+        sourceEl: batchSourceEl,
+        originPath: location.pathname,
+        originNavGen: state.navGeneration,
+      });
       added++;
     }
 
@@ -793,12 +876,23 @@
     }
 
     state.busy = true;
+    const startedPath = item.originPath || location.pathname;
+    const startedNavGen = typeof item.originNavGen === 'number' ? item.originNavGen : state.navGeneration;
+    const sourceEl = item.sourceEl || null;
+    const isStillSameChat = () =>
+      !selfDestructIfOrphaned() &&
+      !state.halted &&
+      state.navGeneration === startedNavGen &&
+      isSameConversationPath(startedPath, location.pathname) &&
+      (!sourceEl || sourceEl.isConnected);
     state.statusText = `正在执行 ${item.calls.map(c => c.tool).join(', ')}...`;
     renderHud();
 
+    let submittedToChat = false;
     try {
       const results = [];
       for (const call of item.calls) {
+        if (!isStillSameChat()) break;
         const res = await sendBg({
           type: 'CALL_TOOL',
           tool: call.tool,
@@ -812,6 +906,15 @@
           responseInput: call.responseInput || item.responseInput,
           container: call.container || item.container,
         });
+      }
+
+      // CRITICAL: If the user switched to another chat or opened New Chat while CALL_TOOL was running,
+      // NEVER write <agentdock_result> into the new composer or click Send (prevents hijacking / creating garbage chats!).
+      if (!isStillSameChat() || results.length !== item.calls.length) {
+        state.pendingQueue = state.pendingQueue.filter(p => p.id !== item.id);
+        await refreshContentState();
+        state.statusText = '后台工具已完成，但你已切换对话或暂停，已取消自动回传以防污染新窗口。';
+        return;
       }
 
       const liveFnCards =
@@ -853,6 +956,7 @@
             );
 
           const trySubmitFnBatch = attempt => {
+            if (!isStillSameChat()) return;
             const btns = liveFnCards.map(findCardSubmitBtn);
             const allReady = btns.every(isBtnReady);
             const lastBtn = btns[btns.length - 1];
@@ -882,6 +986,7 @@
             }
           };
           setTimeout(() => trySubmitFnBatch(0), 380);
+          submittedToChat = true;
         }
       } else {
         const replyBlock = results
@@ -892,12 +997,13 @@
           .join('\n\n');
 
         const input = findPromptInput();
-        if (input) {
+        if (input && isStillSameChat()) {
           setInputValue(input, replyBlock);
           if (state.autoSubmit) {
             if (SITE === 'aistudio') {
               // Wait for AI Studio's ms-run-button to flip from "Add +" (.showing-add) / aria-disabled="true" to active "Run"
               const tryRunAiStudio = attempt => {
+                if (!isStillSameChat()) return;
                 const runBtns = document.querySelectorAll(
                   'ms-run-button button:not([disabled]):not([aria-disabled="true"]):not(.showing-add), button[aria-label="Run" i]:not([disabled]):not([aria-disabled="true"]):not(.showing-add)'
                 );
@@ -917,17 +1023,21 @@
                 }
                 if (attempt < 14) {
                   setTimeout(() => tryRunAiStudio(attempt + 1), 120);
-                } else {
+                } else if (isStillSameChat()) {
                   clickSendButton();
                 }
               };
               setTimeout(() => tryRunAiStudio(0), 180);
             } else {
-              // Wait for Gemini Web's Send button (Chinese "发送消息"/"发送" or English "Send") to become active & verify submission
-              setTimeout(() => { void waitAndClickGeminiSend(input, 4500); }, 220);
+              // Wait for Gemini Web's Send button (arrow_upward / 发送 / Send) while strictly locked to the originating chat!
+              setTimeout(() => {
+                if (!isStillSameChat()) return;
+                void waitAndClickGeminiSend(input, 6000, isStillSameChat);
+              }, 220);
             }
+            submittedToChat = true;
           }
-        } else {
+        } else if (isStillSameChat()) {
           await navigator.clipboard.writeText(replyBlock);
           state.statusText = '未找到输入框，执行结果已复制到剪贴板！';
         }
@@ -952,7 +1062,7 @@
       state.busy = false;
       renderHud();
       // Drain remaining queued calls only when we did NOT just trigger a new model turn (avoid colliding with streaming!)
-      const justSubmittedFencedTurn = item.kind === 'fenced' && state.autoSubmit;
+      const justSubmittedFencedTurn = item.kind === 'fenced' && state.autoSubmit && submittedToChat;
       const underCap = state.maxAutoSteps === 0 || state.autoSteps < state.maxAutoSteps;
       if (
         !justSubmittedFencedTurn &&
@@ -960,7 +1070,8 @@
         state.autoRun &&
         !state.halted &&
         state.pendingQueue.length > 0 &&
-        underCap
+        underCap &&
+        isStillSameChat()
       ) {
         setTimeout(() => void processNextPending(true), 450);
       }
@@ -2121,39 +2232,56 @@
     if (selfDestructIfOrphaned()) return false;
     if (SITE !== 'gemini' || state.busy) return false;
     if (isAuto && !state.autoRecoverGeminiHang) return false;
-    if (isAuto && countTrailingGeminiRetryTurns() >= 1) {
+    if (isAuto && countTrailingGeminiRetryTurns() >= 2) {
       state.geminiRecoveryLimitHit = true;
       state.geminiStuckAlerted = true;
-      state.statusText = '检测到重试后 Gemini 原生连接仍无响应，已停止自动重发（防止刷屏）。建议改用「@agentdock-本机直连」永久技能彻底绕开云端卡流！';
+      state.statusText = '检测到连续 2 次恢复后 Gemini 原生连接仍无响应，已停止自动重发（防止刷屏）。可检查网络后手动点重试。';
       renderHud();
       return false;
     }
+    const startedPath = location.pathname;
+    const startedNavGen = state.navGeneration;
+    const stillSameChat = () =>
+      !selfDestructIfOrphaned() &&
+      state.navGeneration === startedNavGen &&
+      isSameConversationPath(startedPath, location.pathname);
+
     state.busy = true;
     state.geminiConnectingSince = 0;
     state.geminiLastSnapshotHash = '';
     state.geminiStuckAlerted = false;
     state.lastGeminiRecoverAt = Date.now();
     if (isAuto) state.geminiStuckRecoveryCount++;
-    state.statusText = '检测到 Gemini 原生 MCP 长时间无进展，正在停止并重试...';
+    state.statusText = '检测到 Gemini 原生「正在连接 Agentdock」静默卡死，正在自动停止并续跑...';
     renderHud();
     try {
       const stopBtn = findGeminiStopButton();
       if (stopBtn) {
         stopBtn.click();
         // Wait for Gemini Web to actually finish aborting the active stream & hide the Stop button (often 1.5–4.5s)
-        await waitForCondition(() => !isModelStreaming(), 6500, 150);
+        await waitForCondition(() => !stillSameChat() || !isModelStreaming(), 6500, 150);
+        if (!stillSameChat()) {
+          state.statusText = '你已切换对话，已取消原对话的重试发送。';
+          return false;
+        }
         await sleepMs(350);
+      }
+      if (!stillSameChat()) {
+        state.statusText = '你已切换对话，已取消原对话的重试发送。';
+        return false;
       }
       const inp = findPromptInput();
       if (inp) {
         setInputValue(inp, GEMINI_RETRY_PROMPT);
         await sleepMs(260);
-        const sent = await waitAndClickGeminiSend(inp, 4500);
-        state.statusText = sent
-          ? isAuto
-            ? '已自动恢复静默卡住的 Gemini 原生连接（单次保护），继续执行中...'
-            : '已手动停止并自动发出重试指令，继续执行中...'
-          : '已填入重试指令，但未检测到发送按钮激活，请手动点一次发送。';
+        const sent = await waitAndClickGeminiSend(inp, 6000, stillSameChat);
+        state.statusText = !stillSameChat()
+          ? '你已切换对话，已取消原对话的重试发送。'
+          : sent
+            ? isAuto
+              ? `已自动恢复静默卡住的 Gemini 原生连接（第 ${state.geminiStuckRecoveryCount}/2 次），继续执行中...`
+              : '已手动停止并自动发出重试指令，继续执行中...'
+            : '已填入重试指令，但未检测到发送按钮激活，请手动点一次发送。';
       } else {
         await navigator.clipboard.writeText(GEMINI_RETRY_PROMPT).catch(() => {});
         state.statusText = '已点击停止；未找到输入框，重试话术已复制到剪贴板。';
@@ -2347,17 +2475,17 @@
         state.geminiConnectingSince = Date.now();
       }
       const elapsed = Date.now() - state.geminiConnectingSince;
-      // Passive HUD alert only by default (`autoRecoverGeminiHang === false`):
-      // Gemini displays "正在连接 Agentdock" throughout legitimate multi-minute local commands,
-      // so we NEVER auto-stop or inject retry prompts unless the user explicitly opts in.
-      const alertMs = connectingText && !answerNowVisible ? 120000 : 180000;
-      const recoverMs = 180000;
-      const cooldownOk = Date.now() - state.lastGeminiRecoverAt >= 180000;
+      // With google-oauth-compat.mjs bounding every Google exec_command to <=25s auto-yield,
+      // a frozen "正在连接 Agentdock" with ZERO DOM change & NO active thinking ("立即回答")
+      // for >=65s is genuinely a stuck Gemini frontend stream (NOT a running local command).
+      const alertMs = connectingText && !answerNowVisible ? 45000 : 180000;
+      const recoverMs = 65000;
+      const cooldownOk = Date.now() - state.lastGeminiRecoverAt >= 65000;
       if (elapsed >= alertMs && !state.geminiStuckAlerted) {
         state.geminiStuckAlerted = true;
         const sec = Math.round(elapsed / 1000);
         state.statusText = connectingText
-          ? `提示：Gemini 原生「正在连接 Agentdock」已静默 ${sec} 秒（若本机正在跑长命令/下载请勿打断；确认真卡死可手动点「🔄 停止并重试」）。`
+          ? `检测到 Gemini 原生「正在连接 Agentdock」已静默 ${sec} 秒${state.autoRecoverGeminiHang ? '，将在 65s 自动停止并重试（也可立即手动点下方按钮）' : '，可手动点「🔄 停止并重试」'}。`
           : `提示：Gemini 原生 @Agentdock 已无变化 ${sec} 秒。确认真卡死时可手动点「🔄 停止并重试」。`;
         renderHud();
       }
@@ -2370,7 +2498,7 @@
         !state.halted &&
         !state.busy &&
         !state.geminiRecoveryLimitHit &&
-        state.geminiStuckRecoveryCount < 1
+        state.geminiStuckRecoveryCount < 2
       ) {
         void recoverGeminiMcpHang(true);
       }
@@ -2544,25 +2672,17 @@
 
     const geminiLongRunBlock =
       SITE === 'gemini' && state.hasToken && state.toolCount > 0
-        ? `<button class="primary full-btn" id="geminiDirectBtn" ${state.mounting ? 'disabled' : ''}>
-             ${
-               state.mounting
-                 ? '⏳ 正在全自动创建永久技能...'
-                 : isGeminiSkillsPage()
-                   ? `✨ 一键自动创建/更新永久技能（${state.selectedToolCount || state.toolCount} 工具）`
-                   : `✨ 一键创建永久技能（@agentdock-本机直连 · 一次永久生效）`
-             }
-           </button>
-           ${state.geminiSkillCreated ? '<button class="primary full-btn" id="goGeminiChatBtn">🚀 立即去 Gemini 对话使用 @agentdock-本机直连</button>' : ''}
-           ${state.geminiStuckAlerted ? '<button class="danger full-btn" id="recoverGeminiPanelBtn">🔄 停止卡住的「正在连接 Agentdock」并重试</button>' : ''}
+        ? `${state.geminiStuckAlerted || isGeminiConnectingToAgentDock() ? '<button class="danger full-btn" id="recoverGeminiPanelBtn">🔄 停止卡住的「正在连接 Agentdock」并重试</button>' : ''}
            <label class="toggle">
              <input type="checkbox" id="autoApproveGeminiChk" ${state.autoApproveGeminiMcp ? 'checked' : ''} />
              <span>原生 @Agentdock 自动点「允许 / 始终允许」</span>
            </label>
            <label class="toggle">
              <input type="checkbox" id="autoRecoverGeminiChk" ${state.autoRecoverGeminiHang ? 'checked' : ''} />
-             <span>原生连接卡死自动停止重试（默认关闭，建议只用手动按钮）</span>
-           </label>`
+             <span>原生连接卡死自动恢复（仅静默 ≥65s 且非思考中触发）</span>
+           </label>
+           ${isGeminiSkillsPage() ? `<button class="primary full-btn" id="geminiDirectBtn" ${state.mounting ? 'disabled' : ''}>${state.mounting ? '⏳ 正在同步永久技能...' : `✨ 一键同步永久技能（${state.selectedToolCount || state.toolCount} 工具）`}</button>` : ''}
+           ${state.geminiSkillCreated ? '<button class="primary full-btn" id="goGeminiChatBtn">🚀 去 Gemini 对话</button>' : ''}`
         : '';
 
     const uiInputOk = Boolean(findPromptInput());
@@ -2602,8 +2722,8 @@
         </div>
 
         <div class="grid">
-          <button id="injectPromptBtn">${SITE === 'aistudio' ? '📋 填入配置测试提问' : '⚡ 本次对话直接启用'}</button>
-          <button id="copyFnBtn">${SITE === 'gemini' ? '✨ 打开技能页' : '🧩 复制函数 JSON'}</button>
+          <button id="injectPromptBtn">${SITE === 'aistudio' ? '📋 填入配置测试提问' : '⚡ 备用：单次直连'}</button>
+          <button id="copyFnBtn">${SITE === 'gemini' ? '✨ 备用：直连技能' : '🧩 复制函数 JSON'}</button>
           <button id="selfTestBtn">🧪 本机环境自检</button>
           <button id="scanNowBtn">🔍 扫描当前回复</button>
         </div>
@@ -2850,10 +2970,18 @@
           /\/prompts\/[^/]+$/i.test(location.pathname) &&
           !/\/prompts\/new_chat\b/i.test(location.pathname);
         if (!isFirstSaveOfNewChat) {
+          state.navGeneration++;
+          state.navBootstrappedUntil = Date.now() + 2500;
           state.autoSteps = 0;
           state.repeatSignature = '';
           state.repeatStreak = 0;
           state.pendingQueue = [];
+          scanForToolCalls(true);
+          if (state.navBootstrapTimer) clearTimeout(state.navBootstrapTimer);
+          state.navBootstrapTimer = setTimeout(() => {
+            state.navBootstrapTimer = null;
+            scanForToolCalls(true);
+          }, 1100);
           state.lastRealUserTurnCount = [...document.querySelectorAll('[data-turn-role="User"], user-query')].filter(
             el => !String(el.textContent || '').includes('<agentdock_result')
           ).length;
@@ -2930,24 +3058,40 @@
     state.watcherTimerId = setInterval(() => {
       if (selfDestructIfOrphaned()) return;
       if (location.href !== state.lastObservedUrl) {
+        const prevPath = (() => {
+          try { return new URL(state.lastObservedUrl).pathname; } catch { return ''; }
+        })();
+        const isFirstSaveOfNewGeminiChat = isSameConversationPath(prevPath, location.pathname) && prevPath !== location.pathname;
         state.lastObservedUrl = location.href;
-        state.autoSteps = 0;
-        state.repeatSignature = '';
-        state.repeatStreak = 0;
-        state.geminiConnectingSince = 0;
-        state.geminiLastStreamLen = -1;
-        state.geminiLastSnapshotHash = '';
-        state.geminiStuckAlerted = false;
-        state.geminiStuckRecoveryCount = 0;
-        state.geminiRecoveryLimitHit = false;
-        state.lastGeminiRecoverAt = 0;
-        state.pendingQueue = [];
-        state.lastRealUserTurnCount = [...document.querySelectorAll('user-query')].filter(
-          el => !String(el.textContent || '').includes('<agentdock_result')
-        ).length;
-        if (state.haltReason === 'cap' || state.haltReason === 'loop') {
-          state.halted = false;
-          state.haltReason = '';
+        if (!isFirstSaveOfNewGeminiChat) {
+          state.navGeneration++;
+          state.navBootstrappedUntil = Date.now() + 2500;
+          state.autoSteps = 0;
+          state.repeatSignature = '';
+          state.repeatStreak = 0;
+          state.geminiConnectingSince = 0;
+          state.geminiLastStreamLen = -1;
+          state.geminiLastSnapshotHash = '';
+          state.geminiStuckAlerted = false;
+          state.geminiStuckRecoveryCount = 0;
+          state.geminiRecoveryLimitHit = false;
+          state.lastGeminiRecoverAt = 0;
+          state.pendingQueue = [];
+          // Mark all historical code blocks in the newly opened chat as seen so switching chats NEVER re-executes old turns!
+          scanForToolCalls(true);
+          if (state.navBootstrapTimer) clearTimeout(state.navBootstrapTimer);
+          state.navBootstrapTimer = setTimeout(() => {
+            state.navBootstrapTimer = null;
+            scanForToolCalls(true);
+            compactBridgeNodes();
+          }, 1100);
+          state.lastRealUserTurnCount = [...document.querySelectorAll('user-query')].filter(
+            el => !String(el.textContent || '').includes('<agentdock_result')
+          ).length;
+          if (state.haltReason === 'cap' || state.haltReason === 'loop') {
+            state.halted = false;
+            state.haltReason = '';
+          }
         }
         renderHud();
       }

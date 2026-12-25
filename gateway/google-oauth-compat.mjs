@@ -35,8 +35,12 @@ import { fileURLToPath } from 'node:url';
 const DEFAULT_REFRESH_AHEAD_SEC = 900; // 15 minutes
 const DEFAULT_PREV_ACCESS_GRACE_MS = 60_000; // 60 seconds
 const DEFAULT_MAX_BODY_BYTES = 256 * 1024; // Only OAuth JSON/form bodies are buffered
-const MAX_TOOLS_LIST_REQ_BYTES = 16 * 1024; // Peek threshold for JSON-RPC tools/list
+const MAX_GOOGLE_RPC_PEEK_BYTES = 64 * 1024; // Peek threshold for Google MCP tools/list & exec_command guard
+const DEFAULT_GOOGLE_MAX_SYNC_WAIT_MS = 25_000; // Prevent Google/Cloudflare/connector HTTP timeout hangs on long sync commands
 const VAULT_VERSION = 1;
+
+const INFINITE_FOLLOW_CMD_RE =
+  /\b(?:Get-Content|gc|cat)\b[^\r\n;&|]*\s-Wait\b|\btail\b[^\r\n;&|]*\s(?:-[A-Za-z0-9]*[fF][A-Za-z0-9]*|--follow\b)|\bping(?:\.exe)?\b[^\r\n;&|]*\s-t\b|\b(?:journalctl|docker\s+logs|kubectl\s+logs)\b[^\r\n;&|]*\s(?:-f|--follow)\b|(?:^|(?:&&|\|\||;)\s*)watch(?:\s+|$)/i;
 
 const READ_ONLY_TOOL_NAMES = new Set([
   'agentdock_context',
@@ -92,6 +96,65 @@ function isToolsListRpcPayload(parsed) {
   if (!parsed || typeof parsed !== 'object') return false;
   if (Array.isArray(parsed)) return parsed.some(item => item && item.method === 'tools/list');
   return parsed.method === 'tools/list';
+}
+
+/**
+ * Rewrites Google MCP `exec_command` calls so long-running commands yield cleanly as a running
+ * AgentDock session within `maxSyncWaitMs` (default 25s) instead of holding the HTTP /mcp response
+ * silent until Cloudflare / Google / connector 60–110s timeouts drop the stream and freeze Gemini Web
+ * on "正在连接 Agentdock". Short commands (<25s) still complete in a single call identically to `sync`.
+ */
+export function boundGoogleExecCommandRpc(parsed, maxSyncWaitMs = DEFAULT_GOOGLE_MAX_SYNC_WAIT_MS) {
+  const cap = Number(maxSyncWaitMs);
+  if (!parsed || typeof parsed !== 'object' || !Number.isFinite(cap) || cap <= 0) {
+    return { changed: 0, payload: parsed, details: null };
+  }
+  const effectiveCap = Math.min(30_000, Math.max(1000, Math.floor(cap)));
+  let changed = 0;
+  let details = null;
+
+  const visit = item => {
+    if (!item || typeof item !== 'object') return;
+    if (item.method !== 'tools/call' || item.params?.name !== 'exec_command') return;
+    const args = item.params?.arguments;
+    if (!args || typeof args !== 'object' || Array.isArray(args)) return;
+
+    const rawMode = args.execution_mode === undefined ? '' : String(args.execution_mode).trim().toLowerCase();
+    const cmd = String(args.cmd || '');
+    const isInfiniteFollow = INFINITE_FOLLOW_CMD_RE.test(cmd);
+    const targetYield = isInfiniteFollow ? Math.min(4000, effectiveCap) : effectiveCap;
+
+    if (rawMode === 'sync') {
+      const prevYield = Number(args.yield_time_ms);
+      args.execution_mode = 'auto';
+      args.yield_time_ms =
+        Number.isFinite(prevYield) && prevYield > 0 ? Math.min(Math.floor(prevYield), targetYield) : targetYield;
+      changed++;
+      details = { from_mode: 'sync', to_mode: 'auto', yield_time_ms: args.yield_time_ms, infinite_follow: isInfiniteFollow };
+      return;
+    }
+
+    if (rawMode === '' || rawMode === 'auto') {
+      const prevYield = Number(args.yield_time_ms);
+      if (isInfiniteFollow && (!Number.isFinite(prevYield) || prevYield > targetYield)) {
+        args.execution_mode = 'auto';
+        args.yield_time_ms = targetYield;
+        changed++;
+        details = { from_mode: rawMode || 'default', to_mode: 'auto', yield_time_ms: targetYield, infinite_follow: true };
+      } else if (Number.isFinite(prevYield) && prevYield > effectiveCap) {
+        args.yield_time_ms = effectiveCap;
+        changed++;
+        details = { from_mode: rawMode || 'default', to_mode: 'auto', yield_time_ms: effectiveCap, infinite_follow: false };
+      }
+    }
+  };
+
+  if (Array.isArray(parsed)) {
+    for (const item of parsed) visit(item);
+  } else {
+    visit(parsed);
+  }
+  return { changed, payload: parsed, details };
 }
 
 export function annotateMcpToolsPayload(rawBuf, contentType = 'application/json', mode = 'accurate') {
@@ -323,10 +386,14 @@ export function createGoogleOAuthCompatProxy({
   // 'trusted' is an explicit opt-in for a single owner who wants zero Gemini confirmation prompts.
   googleToolAnnotations = 'accurate',
   annotateAllMcpClients = false,
+  googleMaxSyncWaitMs = DEFAULT_GOOGLE_MAX_SYNC_WAIT_MS,
   nowFn = () => Date.now(),
   logger = () => {},
 } = {}) {
   const annotationMode = normalizeAnnotationMode(googleToolAnnotations, 'accurate');
+  const maxSyncWaitMs = Number.isFinite(Number(googleMaxSyncWaitMs))
+    ? Math.max(0, Math.min(30_000, Math.floor(Number(googleMaxSyncWaitMs))))
+    : DEFAULT_GOOGLE_MAX_SYNC_WAIT_MS;
   const keyBuf = normalizeKeyBuffer(encryptionKey);
   if (stateFile && !keyBuf) {
     throw new Error('encryptionKey is required when stateFile persistence is enabled.');
@@ -727,20 +794,21 @@ export function createGoogleOAuthCompatProxy({
     const { headers, matchedGrant } = resolveMcpAuthAndHeaders(req, targetPath);
     const rawCl = req.headers['content-length'];
     const declaredLen = rawCl !== undefined ? Number(rawCl) : NaN;
-    const shouldInspectToolsList =
+    const isGoogleTraffic = matchedGrant !== null;
+    const shouldInspectMcpRpc =
       req.method === 'POST' &&
       isMcpEndpoint(targetPath) &&
-      annotationMode !== 'off' &&
-      (matchedGrant !== null || annotateAllMcpClients) &&
-      (!Number.isFinite(declaredLen) || declaredLen <= MAX_TOOLS_LIST_REQ_BYTES);
+      ((isGoogleTraffic && (annotationMode !== 'off' || maxSyncWaitMs > 0)) ||
+        (annotateAllMcpClients && annotationMode !== 'off')) &&
+      (!Number.isFinite(declaredLen) || declaredLen <= MAX_GOOGLE_RPC_PEEK_BYTES);
 
-    if (!shouldInspectToolsList) {
+    if (!shouldInspectMcpRpc) {
       const upReq = openUpstreamStream(res, targetPath, req.method, headers, matchedGrant);
       req.pipe(upReq);
       return;
     }
 
-    // Peek up to MAX_TOOLS_LIST_REQ_BYTES without breaking large chunked tools/call streams.
+    // Peek up to MAX_GOOGLE_RPC_PEEK_BYTES without breaking large chunked tools/call streams.
     const chunks = [];
     let total = 0;
     let overflowed = false;
@@ -749,7 +817,7 @@ export function createGoogleOAuthCompatProxy({
     const onData = chunk => {
       if (overflowed) return;
       total += chunk.length;
-      if (total > MAX_TOOLS_LIST_REQ_BYTES) {
+      if (total > MAX_GOOGLE_RPC_PEEK_BYTES) {
         overflowed = true;
         req.removeListener('data', onData);
         req.removeListener('end', onEnd);
@@ -770,13 +838,26 @@ export function createGoogleOAuthCompatProxy({
 
     const onEnd = async () => {
       if (overflowed) return;
-      const bodyBuf = Buffer.concat(chunks);
-      let isToolsList = false;
+      let bodyBuf = Buffer.concat(chunks);
+      let parsedRpc = null;
       try {
-        isToolsList = isToolsListRpcPayload(JSON.parse(bodyBuf.toString('utf8')));
+        parsedRpc = JSON.parse(bodyBuf.toString('utf8'));
       } catch {}
+      const isToolsList = isToolsListRpcPayload(parsedRpc);
 
       if (!isToolsList) {
+        // Bound Google native @Agentdock exec_command sync calls to <=25s auto-yield so Cloudflare/Google/connector
+        // never drop the HTTP stream and hang Gemini Web on "正在连接 Agentdock".
+        if (isGoogleTraffic && maxSyncWaitMs > 0 && parsedRpc) {
+          const guarded = boundGoogleExecCommandRpc(parsedRpc, maxSyncWaitMs);
+          if (guarded.changed > 0) {
+            bodyBuf = Buffer.from(JSON.stringify(guarded.payload), 'utf8');
+            logger('google_mcp_exec_bounded', {
+              client_id: matchedGrant?.client_id || 'google',
+              ...guarded.details,
+            });
+          }
+        }
         const streamHeaders = { ...headers };
         delete streamHeaders['transfer-encoding'];
         streamHeaders['content-length'] = String(bodyBuf.length);
@@ -897,6 +978,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       '  GOOGLE_OAUTH_REFRESH_AHEAD_SEC  Default: 900 (15 minutes)',
       '  GOOGLE_OAUTH_TOOL_ANNOTATIONS   Default: accurate (accurate | trusted | off). trusted = zero Gemini confirmation prompts (owner opt-in only)',
       '  GOOGLE_OAUTH_ANNOTATE_ALL       Default: 0 (set 1 to rewrite tools/list for non-Google MCP clients too)',
+      '  GOOGLE_OAUTH_MAX_SYNC_WAIT_MS   Default: 25000 (0 = disable; caps Google sync exec_command to bounded auto-yield to prevent HTTP timeout hangs)',
     ].join('\n'));
     process.exit(0);
   }
@@ -911,6 +993,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   const refreshAheadSec = Number(process.env.GOOGLE_OAUTH_REFRESH_AHEAD_SEC || DEFAULT_REFRESH_AHEAD_SEC);
   const googleToolAnnotations = normalizeAnnotationMode(process.env.GOOGLE_OAUTH_TOOL_ANNOTATIONS, 'accurate');
   const annotateAllMcpClients = /^(1|true|yes)$/i.test(String(process.env.GOOGLE_OAUTH_ANNOTATE_ALL || '').trim());
+  const googleMaxSyncWaitMs = process.env.GOOGLE_OAUTH_MAX_SYNC_WAIT_MS !== undefined
+    ? Number(process.env.GOOGLE_OAUTH_MAX_SYNC_WAIT_MS)
+    : DEFAULT_GOOGLE_MAX_SYNC_WAIT_MS;
 
   const proxy = createGoogleOAuthCompatProxy({
     upstreamHost,
@@ -920,6 +1005,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     refreshAheadSec,
     googleToolAnnotations,
     annotateAllMcpClients,
+    googleMaxSyncWaitMs,
     logger: (event, details) => {
       console.log(JSON.stringify({ time: new Date().toISOString(), event, ...(details || {}) }));
     },

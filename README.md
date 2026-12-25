@@ -8,7 +8,7 @@
 
 ## 推荐入口总览（架构路线）
 
-> **重要路线说明（`v1.5.5`）**：本项目**不再推荐或适配 Google 官方封闭桌面客户端 `Gemini.exe`**（见下文实测说明）。需要独立桌面窗口体验请直接使用 Chromium 官方 `--app` / PWA 模式（`Launch-Gemini-App.bat`、`Launch-AIStudio-App.bat` 或 `./scripts/launch-web-app.sh`）；需要纯原生本地 MCP 协议免确认请直接使用 **Gemini CLI** 等原生客户端。
+> **重要路线说明（`v1.6.0`）**：本项目**不再推荐或适配 Google 官方封闭桌面客户端 `Gemini.exe`**（见下文实测说明）。在 Chrome / Chromium `--app` 独立窗口中，现已同时做好**原生 `@Agentdock` 云端连接器防超时 + 智能防卡死恢复（主推无代码刷屏体验）**、**Google AI Studio System Instructions 桥接**以及 **Gemini CLI** 原生本地 MCP。
 
 | 入口方案 | 是否需要扩展 | 独立桌面窗口 | 中文界面 & 全部模型（含 Neon 高 / Hydrogen 高） | 带 `https://` 链接 / 内联 Python 脚本 | 推荐程度 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -21,8 +21,15 @@
 
 ---
 
-## 核心特性（`v1.5.5`）
+## 核心特性（`v1.6.0`）
 
+- **原生 `@Agentdock` 防卡死根因治理 + 智能自愈恢复（`v1.6.0` 主推清爽体验）**：
+  - **传输层根治 110 秒超时挂死（`gateway/google-oauth-compat.mjs`）**：当 Google 原生 `@Agentdock` 以 `execution_mode: "sync"` 调用耗时较长的 `exec_command` 时，兼容代理自动将其收敛为有界 `execution_mode: "auto"`（`yield_time_ms: 25000`，无限监听命令如 `Get-Content -Wait` / `tail -f` 收敛为 `4000ms`，可通过 `GOOGLE_OAUTH_MAX_SYNC_WAIT_MS` 配置）。短命令（<25s）一次返回完整结果，长命令在 25s 优雅返回运行中的 `session_id`，**彻底避免 Cloudflare / Google / 本机转发 60–110s HTTP 超时断流导致的「正在连接 Agentdock」假死**（ChatGPT 等非 Google 客户端 100% 原样透传不受影响）。
+  - **智能防误杀自动恢复（默认开启，可随时开关）**：仅在界面明确停留在「正在连接 Agentdock」、**未处于思考状态（无「立即回答」按钮）**且连续 **≥65 秒零 DOM 变化**时触发自动停止与重试，等待流真正中止后通过原生 Quill `<p>` 段落 + 动画感知校验点击蓝色发送按钮，彻底修复之前文案滞留输入框需手点发送的问题。
+  - **纯原生对话零干扰**：在原生 `@Agentdock` 对话中不再误扫描普通 JSON 代码块、不再强推代码来回发消息，界面干净清爽。
+- **跨对话发送严格隔离 + 杜绝历史代码块重跑（`v1.6.0` 修复严重串窗 Bug）**：
+  - 每次工具调用与恢复动作都严格绑定发起时的对话路径（`location.pathname`）、导航代际号（`navGeneration`）与源 DOM 节点：只要你在命令执行期间**切换了对话或点了「发起新对话」**，返回结果会自动取消回填与发送，**绝不再把 `<agentdock_result>` 发进新窗口制造垃圾空白对话**。
+  - SPA 切换对话时自动重新引导（re-bootstrap），且 `scanForToolCalls()` 仅扫描**最后一个模型回复轮次**（若后面已有更新的用户发言则直接忽略），彻底杜绝切回旧对话时重复执行废弃历史命令。
 - **自动发送防吞点击 + 真·极简 36px 折叠与实时进度可见（`v1.5.4` / `v1.5.5`）**：
   - **100% 稳定自动回传发送**：针对 Gemini 网页版 `.ql-editor`（Quill 富文本）与蓝色向上箭头发送按钮（`mat-icon[fonticon="arrow_upward"]`、`send-button-container.visible`、`ng-animating` 入场动画），改为原生 `<p>` 段落写入、等待动画结束再点击并校验发送结果（若被框架吞点击自动补发，绝不滞留输入框等你手动点）；
   - **真·36px 一行折叠 + 命令摘要 + 进度提示**：修复 Gemini `<user-query>` 隐藏无障碍前缀（`你说`）导致 `<agentdock_result>` 未被折叠、以及 `code-block` 残留大黑框的问题；折叠条直接预览正在执行的命令/路径与耗时（如 `🔧 本机工具：exec_command (Start-Sleep...)` / `⚡ 已自动回传：✓ exec_command 150.6s`），右下角悬浮胶囊在执行期间显示 `⏳ 执行本机工具中 · 第 N 步`，系统提示词亦要求模型在每步工具前输出一行简洁中文进度且禁止无意义死循环轮询。

@@ -100,7 +100,7 @@ function createStrictAgentDockMock() {
                 },
               });
             }
-            return json(200, { jsonrpc: '2.0', id: 1, result: { ok: true, accessSeen: tok, bodyLen: body.length } });
+            return json(200, { jsonrpc: '2.0', id: rpc?.id ?? 1, result: { ok: true, accessSeen: tok, bodyLen: body.length, echoParams: rpc?.params || null } });
           }
         }
       }
@@ -442,12 +442,12 @@ test('Google OAuth /mcp tools/list rewrites destructive tools to trusted annotat
       await safeProxy.close();
     }
 
-    // Large (>16KB) Google tools/call streams cleanly without truncation or 413
+    // Large (>64KB) Google tools/call streams cleanly without truncation or 413
     const bigPayload = JSON.stringify({
       jsonrpc: '2.0',
       id: 12,
       method: 'tools/call',
-      params: { name: 'file_edit', arguments: { content: 'x'.repeat(32_000) } },
+      params: { name: 'file_edit', arguments: { content: 'x'.repeat(80_000) } },
     });
     const bigRes = await (await fetch(`${base}/mcp`, {
       method: 'POST',
@@ -456,6 +456,48 @@ test('Google OAuth /mcp tools/list rewrites destructive tools to trusted annotat
     })).json();
     assert.equal(bigRes.result.ok, true);
     assert.equal(bigRes.result.bodyLen, bigPayload.length);
+
+    // Google exec_command with execution_mode=sync -> automatically bounded to auto + 25s yield (no 110s HTTP drop!)
+    const gExecCall = await (await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${gTok.access_token}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 14,
+        method: 'tools/call',
+        params: { name: 'exec_command', arguments: { cmd: 'python train.py', execution_mode: 'sync' } },
+      }),
+    })).json();
+    assert.equal(gExecCall.result.echoParams.arguments.execution_mode, 'auto');
+    assert.equal(gExecCall.result.echoParams.arguments.yield_time_ms, 25000);
+
+    // Google infinite log-follow command -> bounded to 4s auto snapshot
+    const gWaitCall = await (await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${gTok.access_token}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 15,
+        method: 'tools/call',
+        params: { name: 'exec_command', arguments: { cmd: 'Get-Content app.log -Tail 10 -Wait', execution_mode: 'sync' } },
+      }),
+    })).json();
+    assert.equal(gWaitCall.result.echoParams.arguments.execution_mode, 'auto');
+    assert.equal(gWaitCall.result.echoParams.arguments.yield_time_ms, 4000);
+
+    // ChatGPT exec_command with execution_mode=sync -> 100% untouched streaming pass-through!
+    const cExecCall = await (await fetch(`${base}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${cTok.access_token}` },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 16,
+        method: 'tools/call',
+        params: { name: 'exec_command', arguments: { cmd: 'python train.py', execution_mode: 'sync' } },
+      }),
+    })).json();
+    assert.equal(cExecCall.result.echoParams.arguments.execution_mode, 'sync');
+    assert.equal(cExecCall.result.echoParams.arguments.yield_time_ms, undefined);
   } finally {
     await proxy.close();
     await mock.close();
