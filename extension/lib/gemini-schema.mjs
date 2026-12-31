@@ -205,6 +205,8 @@ export const READ_ONLY_TOOL_NAMES = new Set([
   'mcp_tool_search',
   'mcp_tool_inspect',
   'browser_snapshot',
+  'recall_search',
+  'recall_read',
 ]);
 
 export const TOOL_ANNOTATION_MODES = new Set(['off', 'accurate', 'trusted']);

@@ -503,3 +503,153 @@ test('Google OAuth /mcp tools/list rewrites destructive tools to trusted annotat
     await mock.close();
   }
 });
+
+test('AgentDock v1.3.0 strict mcp OAuth scope, legacy v1.2.0 grant migration, and /context boundary + grace', async () => {
+  let upstreamRefreshCalls = 0;
+  let seq = 0;
+  let strictV130Mode = false; // Starts as v1.2.0 (empty scope), then upgrades in-place to v1.3.0 (enforces scope="mcp")
+  const grants = new Map();
+
+  const mockV130 = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = Buffer.concat(chunks).toString('utf8');
+    const json = (s, o, extra = {}) => {
+      const b = Buffer.from(JSON.stringify(o));
+      res.writeHead(s, { 'content-type': 'application/json', 'content-length': String(b.length), ...extra });
+      res.end(b);
+    };
+
+    if (req.method === 'POST' && req.url === '/register') {
+      const parsed = JSON.parse(body);
+      return json(201, { client_id: `adcr_v130_${++seq}`, ...parsed });
+    }
+    if (req.method === 'POST' && req.url === '/oauth/token') {
+      const p = new URLSearchParams(body);
+      const gt = p.get('grant_type');
+      if (gt === 'authorization_code') {
+        const gid = `g_${++seq}`;
+        const g = { client_id: p.get('client_id'), access: `at_${seq}_1`, refresh: `rt_${seq}_1`, scope: strictV130Mode ? 'mcp' : '' };
+        grants.set(gid, g);
+        const resp = { access_token: g.access, token_type: 'Bearer', expires_in: 3600, refresh_token: g.refresh };
+        if (g.scope) resp.scope = g.scope;
+        return json(200, resp);
+      }
+      if (gt === 'refresh_token') {
+        upstreamRefreshCalls++;
+        if (strictV130Mode && p.has('scope')) {
+          const norm = String(p.get('scope') || '').trim().replace(/\s+/g, ' ');
+          if (norm !== 'mcp') return json(400, { error: 'invalid_scope' });
+        }
+        const rt = p.get('refresh_token');
+        for (const g of grants.values()) {
+          if (g.refresh === rt) {
+            g.access = `at_${++seq}`;
+            g.refresh = `rt_${seq}`;
+            if (strictV130Mode) g.scope = 'mcp';
+            const resp = { access_token: g.access, token_type: 'Bearer', expires_in: 3600, refresh_token: g.refresh };
+            if (g.scope) resp.scope = g.scope;
+            return json(200, resp);
+          }
+        }
+        return json(400, { error: 'invalid_grant' });
+      }
+    }
+    if (req.url === '/context') {
+      // Simulate AgentDock v1.3.0 /context runtime access boundary: Origin/Host validation + Bearer auth
+      if (req.headers.origin && req.headers.origin !== 'https://example.workers.dev') {
+        return json(403, { ok: false, code: 'UNTRUSTED_ORIGIN_OR_HOST' });
+      }
+      const m = /^Bearer\s+(\S+)$/i.exec(String(req.headers.authorization || ''));
+      const tok = m ? m[1] : '';
+      for (const g of grants.values()) {
+        if (g.access === tok) return json(200, { ok: true, accessSeen: tok });
+      }
+      return json(401, { ok: false, code: 'UNAUTHORIZED' }, {
+        'www-authenticate': 'Bearer realm="OAuth", resource_metadata="https://example.workers.dev/.well-known/oauth-protected-resource/mcp", scope="mcp"',
+      });
+    }
+    return json(404, { error: 'not_found' });
+  });
+
+  const upPort = await new Promise(r => mockV130.listen(0, '127.0.0.1', () => r(mockV130.address().port)));
+  let fakeNow = Date.UTC(2027, 0, 1, 0, 0, 0);
+  const proxy = createGoogleOAuthCompatProxy({ upstreamPort: upPort, nowFn: () => fakeNow });
+  const addr = await proxy.listen(0);
+  const base = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    // 1. Grant created under v1.2.0 (no scope field)
+    const reg = await (await fetch(`${base}/register`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ client_name: 'Google', redirect_uris: ['https://oauth-redirect.googleusercontent.com/r/v130'] }),
+    })).json();
+    const tokV120 = await (await fetch(`${base}/oauth/token`, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'authorization_code', code: 'c', client_id: reg.client_id, redirect_uri: 'https://oauth-redirect.googleusercontent.com/r/v130' }),
+    })).json();
+    assert.match(tokV120.refresh_token, /^adgpr_/);
+    assert.equal(tokV120.scope, undefined);
+
+    // 2. Upstream upgrades in-place to AgentDock v1.3.0 (enforces canonical "mcp" scope)
+    strictV130Mode = true;
+    fakeNow += 2 * 3600 * 1000;
+
+    // Empty explicit scope= must return 400 invalid_scope and MUST NOT revoke the grant!
+    const emptyScopeRes = await fetch(`${base}/oauth/token`, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', client_id: reg.client_id, refresh_token: tokV120.refresh_token, scope: '   ' }),
+    });
+    assert.equal(emptyScopeRes.status, 400);
+    assert.equal((await emptyScopeRes.json()).error, 'invalid_scope');
+    assert.equal(upstreamRefreshCalls, 0);
+
+    // First refresh with omitted scope seamlessly migrates legacy v1.2.0 grant -> scope="mcp"!
+    const migratedRes = await fetch(`${base}/oauth/token`, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', client_id: reg.client_id, refresh_token: tokV120.refresh_token }),
+    });
+    assert.equal(migratedRes.status, 200);
+    const tokV130 = await migratedRes.json();
+    assert.equal(tokV130.scope, 'mcp');
+    assert.equal(tokV130.refresh_token, tokV120.refresh_token);
+    assert.equal(upstreamRefreshCalls, 1);
+
+    // Cached refresh with scope="  mcp  " hits cache cleanly & preserves scope="mcp"
+    fakeNow += 30_000;
+    const cachedMcpRes = await fetch(`${base}/oauth/token`, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', client_id: reg.client_id, refresh_token: tokV120.refresh_token, scope: '  mcp  ' }),
+    });
+    assert.equal(cachedMcpRes.status, 200);
+    const cachedMcp = await cachedMcpRes.json();
+    assert.equal(cachedMcp.scope, 'mcp');
+    assert.equal(cachedMcp.access_token, tokV130.access_token);
+    assert.equal(upstreamRefreshCalls, 1);
+
+    // Cached refresh with wrong scope="admin" must be rejected with 400 invalid_scope (no cache bypass, no grant revocation!)
+    const badScopeRes = await fetch(`${base}/oauth/token`, {
+      method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ grant_type: 'refresh_token', client_id: reg.client_id, refresh_token: tokV120.refresh_token, scope: 'admin' }),
+    });
+    assert.equal(badScopeRes.status, 400);
+    assert.equal((await badScopeRes.json()).error, 'invalid_scope');
+    assert.equal(proxy.stats().googleGrants, 1);
+
+    // 3. /context 60s previous-access grace works AND preserves v1.3.0 Host/Origin boundary!
+    const ctxGrace = await fetch(`${base}/context`, {
+      headers: { Authorization: `Bearer ${tokV120.access_token}` },
+    });
+    assert.equal(ctxGrace.status, 200);
+    assert.equal((await ctxGrace.json()).accessSeen, tokV130.access_token);
+
+    const ctxEvilOrigin = await fetch(`${base}/context`, {
+      headers: { Authorization: `Bearer ${tokV130.access_token}`, Origin: 'https://evil.example' },
+    });
+    assert.equal(ctxEvilOrigin.status, 403);
+    assert.equal((await ctxEvilOrigin.json()).code, 'UNTRUSTED_ORIGIN_OR_HOST');
+  } finally {
+    await proxy.close();
+    await new Promise(r => mockV130.close(r));
+  }
+});

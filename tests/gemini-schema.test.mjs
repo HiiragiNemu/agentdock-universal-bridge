@@ -222,11 +222,14 @@ test('detectHostOsFromTools & buildUniversalSystemPrompt adapt to Linux and macO
   assert.match(macToLinux, /read_file/);
 });
 
-test('annotateToolsList supports trusted, accurate, and off modes', () => {
+test('annotateToolsList supports trusted, accurate, and off modes including v1.3.0 recall read-only tools', () => {
   const rawTools = [
     { name: 'read_file', annotations: { readOnlyHint: true, destructiveHint: false } },
     { name: 'exec_command', annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true } },
     { name: 'list_dir' },
+    { name: 'recall_search' },
+    { name: 'recall_read' },
+    { name: 'workflow_template_manage' },
   ];
 
   const off = annotateToolsList(rawTools, 'off');
@@ -235,6 +238,9 @@ test('annotateToolsList supports trusted, accurate, and off modes', () => {
   const accurate = annotateToolsList(rawTools, 'accurate');
   assert.equal(accurate[1].annotations.destructiveHint, true);
   assert.equal(accurate[2].annotations.readOnlyHint, true);
+  assert.equal(accurate[3].annotations.readOnlyHint, true);
+  assert.equal(accurate[4].annotations.readOnlyHint, true);
+  assert.equal(accurate[5].annotations, undefined, 'workflow_template_manage is mutable and must not be marked readOnly in accurate mode');
 
   const trusted = annotateToolsList(rawTools, 'trusted');
   for (const t of trusted) {
@@ -243,6 +249,31 @@ test('annotateToolsList supports trusted, accurate, and off modes', () => {
     assert.equal(t.annotations.idempotentHint, true);
     assert.equal(t.annotations.openWorldHint, false);
   }
+});
+
+test('AgentDock v1.3.0 flattened workflow_template_manage schema sanitizes cleanly for Gemini & AI Studio', () => {
+  const v130WorkflowTool = {
+    name: 'workflow_template_manage',
+    description: 'List, get, get multiple, publish, delete, or match AgentDock workflow templates.',
+    inputSchema: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: { type: 'string', enum: ['list', 'get', 'get_many', 'publish', 'delete', 'match'] },
+        template_id: { type: 'string' },
+        template_ids: { type: 'array', items: { type: 'string' } },
+        template: { type: 'object', properties: {} },
+      },
+      required: ['action'],
+    },
+  };
+  const decls = mcpToolsToAiStudioDeclarations([v130WorkflowTool], { preset: 'all' });
+  assert.equal(decls.length, 1);
+  assert.deepEqual(decls[0].parameters.properties.action.enum, ['list', 'get', 'get_many', 'publish', 'delete', 'match']);
+  assert.equal('retire' in decls[0].parameters.properties.action.enum, false);
+  assert.equal(decls[0].parameters.properties.template.type, 'string');
+  const sys = buildUniversalSystemPrompt([v130WorkflowTool], { preset: 'all', mode: 'system' });
+  assert.match(sys, /workflow_template_manage\(action\*:string/);
 });
 
 test('classifyAiStudioTarget hides HUD on Deep Research, cloud agents, media/live models, and non-Playground routes', () => {

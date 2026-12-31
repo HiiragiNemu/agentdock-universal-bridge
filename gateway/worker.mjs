@@ -13,7 +13,7 @@
  * - Optional automatic `tools/list` Gemini JSON Schema sanitization
  */
 
-import { annotateToolsList, sanitizeMcpToolsList } from '../extension/lib/gemini-schema.mjs';
+import { annotateToolsList, guardInfiniteSyncCommand, sanitizeMcpToolsList } from '../extension/lib/gemini-schema.mjs';
 
 const ALLOWED_CORS_ORIGINS = new Set([
   'https://chatgpt.com',
@@ -26,6 +26,67 @@ const ACCESS_TTL_SEC = 3600;
 const ACCESS_GRACE_SEC = 60;
 const REFRESH_GRACE_SEC = 30;
 const CODE_TTL_SEC = 300;
+const MCP_OAUTH_SCOPE = 'mcp';
+const DEFAULT_GOOGLE_MAX_SYNC_WAIT_MS = 25000;
+
+function normalizeWorkerScope(raw, { allowLegacyAliases = false } = {}) {
+  if (raw === null || raw === undefined) return { scope: MCP_OAUTH_SCOPE, error: '' };
+  const norm = String(raw).trim().replace(/\s+/g, ' ');
+  if (!norm) return { scope: '', error: 'invalid_scope' };
+  if (norm === MCP_OAUTH_SCOPE) return { scope: MCP_OAUTH_SCOPE, error: '' };
+  if (allowLegacyAliases && (norm === 'mcp:tools' || norm === 'mcp:tools offline_access' || norm === 'mcp offline_access')) {
+    return { scope: MCP_OAUTH_SCOPE, error: '' };
+  }
+  return { scope: '', error: 'invalid_scope' };
+}
+
+function isGoogleRedirectList(redirectUrisJson) {
+  try {
+    const list = JSON.parse(String(redirectUrisJson || '[]'));
+    return Array.isArray(list) && list.some(uri => {
+      try {
+        const u = new URL(uri);
+        return u.protocol === 'https:' && /^oauth-redirect(?:-sandbox)?\.googleusercontent\.com$/i.test(u.hostname);
+      } catch {
+        return false;
+      }
+    });
+  } catch {
+    return false;
+  }
+}
+
+function boundWorkerGoogleExecCommand(rpcPayload, maxSyncWaitMs = DEFAULT_GOOGLE_MAX_SYNC_WAIT_MS) {
+  const cap = Number(maxSyncWaitMs);
+  if (!rpcPayload || typeof rpcPayload !== 'object' || !Number.isFinite(cap) || cap <= 0) return false;
+  const effectiveCap = Math.min(30000, Math.max(1000, Math.floor(cap)));
+  let changed = false;
+  const visit = item => {
+    if (!item || typeof item !== 'object') return;
+    if (item.method !== 'tools/call' || item.params?.name !== 'exec_command') return;
+    const args = item.params?.arguments;
+    if (!args || typeof args !== 'object' || Array.isArray(args)) return;
+    const guarded = guardInfiniteSyncCommand('exec_command', args);
+    if (guarded !== args) {
+      item.params.arguments = guarded;
+      changed = true;
+      return;
+    }
+    const rawMode = args.execution_mode === undefined ? '' : String(args.execution_mode).trim().toLowerCase();
+    if (rawMode === 'sync') {
+      const prevYield = Number(args.yield_time_ms);
+      args.execution_mode = 'auto';
+      args.yield_time_ms = Number.isFinite(prevYield) && prevYield > 0 ? Math.min(Math.floor(prevYield), effectiveCap) : effectiveCap;
+      changed = true;
+    } else if ((rawMode === '' || rawMode === 'auto') && Number.isFinite(Number(args.yield_time_ms)) && Number(args.yield_time_ms) > effectiveCap) {
+      args.yield_time_ms = effectiveCap;
+      changed = true;
+    }
+  };
+  if (Array.isArray(rpcPayload)) rpcPayload.forEach(visit);
+  else visit(rpcPayload);
+  return changed;
+}
 
 function base64url(bytes) {
   let bin = '';
@@ -136,7 +197,7 @@ export class UniversalGatewayDO {
     return (this.env.PUBLIC_ORIGIN || new URL(request.url).origin).replace(/\/+$/, '');
   }
 
-  async _forwardToLocal(request, { sanitizeTools = false } = {}) {
+  async _forwardToLocal(request, { sanitizeTools = false, isGoogleClient = false } = {}) {
     if (!this.bridgeWs || this.bridgeWs.readyState !== 1) {
       return new Response(JSON.stringify({ error: 'Local AgentDock bridge offline.' }), {
         status: 503,
@@ -146,13 +207,19 @@ export class UniversalGatewayDO {
     const id = randomToken(12);
     const url = new URL(request.url);
     const bodyBuf = request.method === 'POST' ? await request.arrayBuffer() : new ArrayBuffer(0);
-    const bodyText = new TextDecoder().decode(bodyBuf);
+    let bodyText = new TextDecoder().decode(bodyBuf);
 
     let isToolsList = false;
-    if (sanitizeTools && url.pathname === '/mcp' && bodyText) {
+    if (url.pathname === '/mcp' && bodyText) {
       try {
         const rpc = JSON.parse(bodyText);
-        if (rpc?.method === 'tools/list') isToolsList = true;
+        if (sanitizeTools && rpc?.method === 'tools/list') isToolsList = true;
+        const maxSyncWaitMs = this.env.GOOGLE_MAX_SYNC_WAIT_MS !== undefined
+          ? Number(this.env.GOOGLE_MAX_SYNC_WAIT_MS)
+          : DEFAULT_GOOGLE_MAX_SYNC_WAIT_MS;
+        if (isGoogleClient && maxSyncWaitMs > 0 && boundWorkerGoogleExecCommand(rpc, maxSyncWaitMs)) {
+          bodyText = JSON.stringify(rpc);
+        }
       } catch {}
     }
 
@@ -207,16 +274,16 @@ export class UniversalGatewayDO {
     return new Response(responseBody, { status: result.status || 200, headers: respHeaders });
   }
 
-  async _verifyBearer(request) {
+  async _verifyBearerWithClient(request) {
     const auth = request.headers.get('Authorization') || '';
-    if (!auth.startsWith('Bearer ')) return false;
+    if (!auth.startsWith('Bearer ')) return { ok: false, isGoogle: false };
     const raw = auth.slice(7).trim();
-    if (!raw) return false;
+    if (!raw) return { ok: false, isGoogle: false };
     const h = await sha256Base64url(raw);
     const now = Math.floor(Date.now() / 1000);
     const rows = [
       ...this.state.storage.sql.exec(
-        `SELECT grant_id, access_hash, access_expires_at, prev_access_hash, prev_access_until
+        `SELECT grant_id, client_id, access_hash, access_expires_at, prev_access_hash, prev_access_until
          FROM grants
          WHERE revoked = 0 AND (
            (access_hash = ? AND access_expires_at >= ?) OR
@@ -225,7 +292,16 @@ export class UniversalGatewayDO {
         h, now, h, now
       ),
     ];
-    return rows.length > 0;
+    if (rows.length === 0) return { ok: false, isGoogle: false };
+    const clientRows = [
+      ...this.state.storage.sql.exec('SELECT client_name, redirect_uris FROM clients WHERE client_id = ?', rows[0].client_id),
+    ];
+    const isGoogle = clientRows.length > 0 && isGoogleRedirectList(clientRows[0].redirect_uris);
+    return { ok: true, isGoogle };
+  }
+
+  async _verifyBearer(request) {
+    return (await this._verifyBearerWithClient(request)).ok;
   }
 
   async fetch(request) {
@@ -284,13 +360,13 @@ export class UniversalGatewayDO {
       return jsonResp(request, origin, { ok: online, bridgeOnline: online, mode: 'non-isolated-agentdock' }, online ? 200 : 503);
     }
 
-    // OAuth 2.1 Discovery (serve BOTH protected-resource paths for maximum client compatibility)
+    // OAuth 2.1 Discovery (AgentDock v1.3.0 canonical "mcp" scope + both protected-resource paths)
     if (path === '/.well-known/oauth-protected-resource' || path === '/.well-known/oauth-protected-resource/mcp') {
       return jsonResp(request, origin, {
         resource: `${origin}/mcp`,
         authorization_servers: [origin],
         bearer_methods_supported: ['header'],
-        scopes_supported: ['mcp:tools', 'offline_access'],
+        scopes_supported: [MCP_OAUTH_SCOPE],
       });
     }
 
@@ -304,7 +380,7 @@ export class UniversalGatewayDO {
         grant_types_supported: ['authorization_code', 'refresh_token'],
         code_challenge_methods_supported: ['S256'],
         token_endpoint_auth_methods_supported: ['none'],
-        scopes_supported: ['mcp:tools', 'offline_access'],
+        scopes_supported: [MCP_OAUTH_SCOPE],
         resource_indicators_supported: true,
       });
     }
@@ -346,6 +422,10 @@ export class UniversalGatewayDO {
       const method = params.get('code_challenge_method') || '';
       const stateParam = params.get('state') || '';
       const resource = params.get('resource') || `${origin}/mcp`;
+      const scopeCheck = normalizeWorkerScope(params.has('scope') ? params.get('scope') : null, { allowLegacyAliases: true });
+      if (scopeCheck.error) {
+        return jsonResp(request, origin, { error: scopeCheck.error, error_description: 'Only scope "mcp" is supported' }, 400);
+      }
 
       if (stateParam.length > 8192) {
         return jsonResp(request, origin, { error: 'invalid_request', error_description: 'state too long' }, 400);
@@ -438,11 +518,15 @@ export class UniversalGatewayDO {
           token_type: 'Bearer',
           expires_in: ACCESS_TTL_SEC,
           refresh_token: refreshToken,
-          scope: 'mcp:tools offline_access',
+          scope: MCP_OAUTH_SCOPE,
         });
       }
 
       if (grantType === 'refresh_token') {
+        const scopeCheck = normalizeWorkerScope(form.has('scope') ? form.get('scope') : null, { allowLegacyAliases: true });
+        if (scopeCheck.error) {
+          return jsonResp(request, origin, { error: scopeCheck.error, error_description: 'Only scope "mcp" is supported' }, 400);
+        }
         const refreshToken = form.get('refresh_token') || '';
         const clientId = form.get('client_id') || '';
         const rh = await sha256Base64url(refreshToken);
@@ -499,7 +583,7 @@ export class UniversalGatewayDO {
           token_type: 'Bearer',
           expires_in: ACCESS_TTL_SEC,
           refresh_token: nextRefresh,
-          scope: 'mcp:tools offline_access',
+          scope: MCP_OAUTH_SCOPE,
         });
       }
 
@@ -508,18 +592,18 @@ export class UniversalGatewayDO {
 
     // Protected MCP Endpoint -> forward directly to native local AgentDock (NO Docker!)
     if (path === '/mcp' || path.startsWith('/mcp/')) {
-      const ok = await this._verifyBearer(request);
-      if (!ok) {
+      const auth = await this._verifyBearerWithClient(request);
+      if (!auth.ok) {
         return jsonResp(
           request,
           origin,
           { error: 'unauthorized' },
           401,
-          { 'WWW-Authenticate': `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp"` }
+          { 'WWW-Authenticate': `Bearer realm="OAuth", resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp", scope="${MCP_OAUTH_SCOPE}"` }
         );
       }
       const sanitizeTools = String(this.env.GEMINI_SANITIZE_SCHEMAS || 'true').toLowerCase() === 'true';
-      const upstream = await this._forwardToLocal(request, { sanitizeTools });
+      const upstream = await this._forwardToLocal(request, { sanitizeTools, isGoogleClient: auth.isGoogle });
       const merged = corsHeaders(request, origin);
       for (const [k, v] of upstream.headers.entries()) {
         if (!merged.has(k)) merged.set(k, v);

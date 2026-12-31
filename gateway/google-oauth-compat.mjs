@@ -1,15 +1,18 @@
 /**
- * Local Google Gemini OAuth Persistent-Refresh Compatibility Proxy for native AgentDock.
+ * Local Google Gemini OAuth Persistent-Refresh Compatibility Proxy for native AgentDock (v1.2.0 / v1.3.0+).
  *
- * Solves Google Gemini / Connected Apps aggressive & concurrent OAuth refresh retries
- * (e.g. uvwt/agentdock#272, where Google retries the previous refresh_token seconds or
- * minutes later, triggering strict rotation reuse detection and permanently revoking
- * the grant).
+ * Solves Google Gemini / Connected Apps aggressive & delayed OAuth refresh retries
+ * (e.g. uvwt/agentdock#272, where Google retries the previous refresh_token 89s or
+ * minutes later — outside even AgentDock v1.3.0's 30s single-use grace window —
+ * triggering strict rotation reuse detection and permanently revoking the grant).
  *
  * Design guarantees:
  * - ChatGPT & all non-Google OAuth clients: 100% transparent streaming pass-through.
  * - Zero password handling: Google signs in directly against AgentDock's native /oauth/authorize.
- * - Zero admin Bearer Token needed: /mcp uses AgentDock's real OAuth access_token.
+ * - Zero admin Bearer Token needed: /mcp & /context use AgentDock's real OAuth access_token.
+ * - AgentDock v1.3.0 strict `mcp` OAuth scope compatibility: preserves & normalizes the canonical
+ *   `mcp` scope, rejects empty/mismatched explicit refresh scopes with `invalid_scope` without
+ *   revoking the grant, and seamlessly migrates legacy v1.2.0 grants on first rotation.
  * - Persistent Refresh Token Linking (Google Connected Apps MCP recommendation):
  *   Google receives a stable `adgpr_*` refresh token that never rotates or invalidates on retry.
  * - Coalesced + cached upstream refresh: while AgentDock's real access_token still has
@@ -18,8 +21,9 @@
  * - Per-grant async mutex: concurrent Google refresh requests after expiry coalesce into
  *   exactly ONE upstream rotation, atomically persisted (AES-256-GCM encrypted at rest) before
  *   responding.
- * - 60s previous-access grace on /mcp: in-flight tool calls using the just-superseded
- *   access_token seamlessly rewrite to the current access_token.
+ * - 60s previous-access grace on /mcp & /context (preserving Host/Origin headers for v1.3.0
+ *   runtime access boundary checks): in-flight calls using the just-superseded access_token
+ *   seamlessly rewrite to the current access_token.
  * - Self-healing 401 detection: if upstream ever returns 401 for a cached Google access_token,
  *   the next Google refresh bypasses cache and forces an upstream rotation.
  * - RFC 9728 root discovery alias: serves /.well-known/oauth-protected-resource by forwarding
@@ -53,7 +57,14 @@ const READ_ONLY_TOOL_NAMES = new Set([
   'mcp_tool_search',
   'mcp_tool_inspect',
   'browser_snapshot',
+  'recall_search',
+  'recall_read',
 ]);
+
+export function normalizeOAuthScope(raw) {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().replace(/\s+/g, ' ');
+}
 
 export function normalizeAnnotationMode(mode, fallback = 'accurate') {
   const m = String(mode ?? '').trim().toLowerCase();
@@ -565,7 +576,7 @@ export function createGoogleOAuthCompatProxy({
         prev_access_hash: null,
         prev_access_until_ms: 0,
         token_type: upJson.token_type || 'Bearer',
-        scope: upJson.scope || undefined,
+        scope: normalizeOAuthScope(upJson.scope) || undefined,
         force_upstream_refresh: false,
         created_at_ms: now,
         updated_at_ms: now,
@@ -598,25 +609,42 @@ export function createGoogleOAuthCompatProxy({
 
           const now = nowFn();
           const remainingSec = Math.floor((entry.cached_access_exp_ms - now) / 1000);
+          const hasExplicitScope = params.has('scope');
+          const reqScope = normalizeOAuthScope(params.get('scope') || '');
+          const grantScope = normalizeOAuthScope(entry.scope || '');
+
+          // Match AgentDock v1.3.0 strict MCP scope contract:
+          // - An explicit empty/whitespace scope parameter is invalid_scope.
+          // - Once a grant is bound to a scope (e.g. "mcp"), requesting a different scope on refresh is invalid_scope
+          //   and must NOT revoke the grant or serve a misleading cache hit.
+          if (hasExplicitScope && !reqScope) {
+            return { statusCode: 400, json: { error: 'invalid_scope', error_description: 'Empty OAuth scope parameter' } };
+          }
+          if (hasExplicitScope && grantScope && reqScope !== grantScope) {
+            return { statusCode: 400, json: { error: 'invalid_scope', error_description: 'Requested scope does not match grant scope' } };
+          }
 
           // Serve fresh cached access_token without rotating AgentDock Core's refresh_token
           if (!entry.force_upstream_refresh && entry.cached_access && remainingSec > refreshAheadSec) {
-            entry.cached_hits = (entry.cached_hits || 0) + 1;
-            entry.updated_at_ms = now;
-            // Cache hits change nothing security-relevant; skip disk writes to avoid churn.
-            logger('google_oauth_refresh_cache_hit', {
-              client_id: entry.client_id,
-              remaining_sec: remainingSec,
-              cached_hits: entry.cached_hits,
-            });
-            const resp = {
-              access_token: entry.cached_access,
-              token_type: entry.token_type || 'Bearer',
-              expires_in: remainingSec,
-              refresh_token: incomingRt,
-            };
-            if (entry.scope) resp.scope = entry.scope;
-            return { statusCode: 200, json: resp };
+            // If legacy v1.2.0 grant has no stored scope yet and client passed an explicit scope, let upstream validate once
+            if (!(hasExplicitScope && !grantScope)) {
+              entry.cached_hits = (entry.cached_hits || 0) + 1;
+              entry.updated_at_ms = now;
+              // Cache hits change nothing security-relevant; skip disk writes to avoid churn.
+              logger('google_oauth_refresh_cache_hit', {
+                client_id: entry.client_id,
+                remaining_sec: remainingSec,
+                cached_hits: entry.cached_hits,
+              });
+              const resp = {
+                access_token: entry.cached_access,
+                token_type: entry.token_type || 'Bearer',
+                expires_in: remainingSec,
+                refresh_token: incomingRt,
+              };
+              if (grantScope) resp.scope = grantScope;
+              return { statusCode: 200, json: resp };
+            }
           }
 
           // Rotate once upstream using current upstream_rt
@@ -627,8 +655,8 @@ export function createGoogleOAuthCompatProxy({
           if (cid) upParams.set('client_id', cid);
           const resource = params.get('resource') || entry.resource;
           if (resource) upParams.set('resource', resource);
-          const scope = params.get('scope') || entry.scope;
-          if (scope) upParams.set('scope', scope);
+          const effectiveScope = reqScope || grantScope;
+          if (effectiveScope) upParams.set('scope', effectiveScope);
 
           const upBody = Buffer.from(upParams.toString(), 'utf8');
           let up;
@@ -668,7 +696,8 @@ export function createGoogleOAuthCompatProxy({
               entry.upstream_rt = upJson.refresh_token;
             }
             if (upJson.token_type) entry.token_type = upJson.token_type;
-            if (upJson.scope) entry.scope = upJson.scope;
+            const rotatedScope = normalizeOAuthScope(upJson.scope || '');
+            if (rotatedScope) entry.scope = rotatedScope;
             entry.force_upstream_refresh = false;
             entry.upstream_rotations = (entry.upstream_rotations || 0) + 1;
             entry.updated_at_ms = tNow;
@@ -695,7 +724,11 @@ export function createGoogleOAuthCompatProxy({
             saveState();
             logger('google_oauth_grant_revoked_upstream', { client_id: entry.client_id });
           } else {
-            logger('google_oauth_refresh_upstream_error', { client_id: entry.client_id, status: up.statusCode });
+            logger('google_oauth_refresh_upstream_error', {
+              client_id: entry.client_id,
+              status: up.statusCode,
+              oauth_error: typeof errJson?.error === 'string' ? errJson.error : null,
+            });
           }
           return { statusCode: up.statusCode, rawHeaders: up.headers, rawBody: up.body };
         });
@@ -731,6 +764,14 @@ export function createGoogleOAuthCompatProxy({
     return targetPath === '/mcp' || targetPath.startsWith('/mcp/') || targetPath.startsWith('/mcp?');
   }
 
+  function isOAuthProtectedEndpoint(targetPath) {
+    return (
+      isMcpEndpoint(targetPath) ||
+      targetPath === '/context' ||
+      targetPath.startsWith('/context?')
+    );
+  }
+
   function resolveMcpAuthAndHeaders(req, targetPath) {
     const headers = {};
     for (const [k, v] of Object.entries(req.headers)) {
@@ -740,7 +781,7 @@ export function createGoogleOAuthCompatProxy({
     }
 
     let matchedGrant = null;
-    if (isMcpEndpoint(targetPath)) {
+    if (isOAuthProtectedEndpoint(targetPath)) {
       const auth = String(req.headers.authorization || '');
       const m = /^Bearer\s+(\S+)$/i.exec(auth.trim());
       if (m) {

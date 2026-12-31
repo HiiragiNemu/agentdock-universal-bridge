@@ -1,6 +1,6 @@
 # AgentDock Universal Bridge
 
-> Zero-Docker, non-isolated cross-platform local host control bridge for **Gemini Web / Standalone App**, **Google AI Studio**, **Gemini CLI**, and **ChatGPT** powered by native [**AgentDock v1.2.0+**](https://github.com/uvwt/agentdock) on **Windows, macOS, and Linux**.
+> Zero-Docker, non-isolated cross-platform local host control bridge for **Gemini Web / Standalone App**, **Google AI Studio**, **Gemini CLI**, and **ChatGPT** powered by native [**AgentDock v1.3.0+**](https://github.com/uvwt/agentdock) (also compatible with `v1.2.0`) on **Windows, macOS, and Linux**.
 
 一套**无 Docker、无隔离壳、直接操控原生 Windows / macOS / Linux 宿主机（含 SSH 隧道连接的远程 Linux VPS）**的通用本地控制桥接方案，围绕本机运行的原生 **AgentDock**（`http://127.0.0.1:8765/mcp`）打通多端入口。
 
@@ -8,7 +8,7 @@
 
 ## 推荐入口总览（架构路线）
 
-> **重要路线说明（`v1.6.1`）**：本项目**不再推荐或适配 Google 官方封闭桌面客户端 `Gemini.exe`**（见下文实测说明）。在 Chrome / Chromium `--app` 独立窗口中，现已同时做好**原生 `@Agentdock` 云端连接器 25s 防超时 + 智能防卡死恢复（原模式清爽交互）**、**`@agentdock-本机直连` 永久技能（0 云端弹窗稳态主推）**、**Google AI Studio System Instructions 桥接**以及 **Gemini CLI** 原生本地 MCP。
+> **重要路线说明（`v1.7.0` · 完整适配 AgentDock `v1.3.0`）**：本项目**不再推荐或适配 Google 官方封闭桌面客户端 `Gemini.exe`**（见下文实测说明）。在 Chrome / Chromium `--app` 独立窗口中，现已完整兼容 **AgentDock `v1.3.0`**（含 `mcp` OAuth scope 严格校验、`/context` 访问边界、30s/60s 刷新宽限协同与扁平化 `workflow_template_manage` 契约），同时做好**原生 `@Agentdock` 云端连接器 25s 防超时 + 智能防卡死恢复（原模式清爽交互）**、**`@agentdock-本机直连` 永久技能（0 云端弹窗稳态主推）**、**Google AI Studio System Instructions 桥接**以及 **Gemini CLI** 原生本地 MCP。
 
 | 入口方案 | 是否需要扩展 | 独立桌面窗口 | 中文界面 & 全部模型（含 Neon 高 / Hydrogen 高） | 带 `https://` 链接 / 内联 Python 脚本 | 推荐程度 |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -21,8 +21,13 @@
 
 ---
 
-## 核心特性（`v1.6.1`）
+## 核心特性（`v1.7.0`）
 
+- **完整适配 AgentDock `v1.3.0` 安全与 OAuth 变更（`v1.7.0`）**：
+  - **严格 `mcp` OAuth Scope 对齐（兼容 `uvwt/agentdock#281`）**：`gateway/google-oauth-compat.mjs` 与 `gateway/worker.mjs` 同步对齐 AgentDock `v1.3.0` 规范的 `mcp` scope（`scopes_supported: ["mcp"]` 与 `WWW-Authenticate: Bearer realm="OAuth", ..., scope="mcp"`），自动规范化空白、对空/不匹配的显式 `scope` 直接返回 `400 invalid_scope` 而不误吊销授权，并支持旧 `v1.2.0` 存量授权在首次轮换时**零重登平滑迁移**到 `mcp` scope。
+  - **与 `v1.3.0` 30s/60s 刷新宽限互补（`uvwt/agentdock#275`）**：AgentDock `v1.3.0` 已在服务端内置 60 秒旧 access 宽限与 30 秒单次 refresh 宽限；但 Google Gemini 仍常在 89 秒或数分钟后重复提交旧 `refresh_token`，`google-oauth-compat.mjs` 提供的稳定 `adgpr_*` 持久刷新令牌、15 分钟缓存、Google 25s `exec_command` 自动转异步与工具注解仍不可替代，且在 `gateway/worker.mjs` 中同步补齐了 Google 25s 防超时保护。
+  - **`/context` 访问边界兼容（`uvwt/agentdock#274`）**：本扩展全部走带 Bearer Token 的 `/mcp`（不依赖无鉴权 `/context`）；`google-oauth-compat.mjs` 同步为 `/context` 补齐 60s 旧 Token 宽限重写与 401 自愈，同时原样透传 `Host` / `Origin` 头，完整保留 `v1.3.0` 的 `UNTRUSTED_ORIGIN_OR_HOST` 安全校验。
+  - **工具清单与扁平化契约兼容（`uvwt/agentdock#273`）**：动态拉取并清洗 `v1.3.0` 扁平化后的 `workflow_template_manage`（`delete` + 按 ID 覆盖，无 `retire`），并在 `accurate` 模式补充 `recall_search` / `recall_read` 只读注解。
 - **折叠视觉修复 + 实时耗时可见 + 多标签页请求合并（`v1.6.1`）**：
   - **修复右上角折叠胶囊裁切**：将 `<agentdock_result>` 与 `agentdock-tool` 折叠条由绝对定位改为**流内自适应宽度（`fit-content` + 标准单行 `text-overflow: ellipsis`）**，彻底解决 Gemini 网页版右上角 `⚡ 已自动回传本机结果…` 右侧文字被截断的问题；窄屏自动优雅省略并支持悬停查看完整提示，同时自动跳过模型思考折叠区与纯原生 `@Agentdock` 对话中的普通 JSON 示例块。
   - **长耗时本机工具实时可见**：执行工具期间右下角悬浮胶囊切换为蓝色脉冲圆点并显示**当前工具名 + 实时每秒递增耗时**（如 `⏳ exec_command · 18s`），展开面板高亮标记「运行中」卡片及实时耗时，清晰区分正在执行的任务与等待队列，一眼确认后台仍在干活而非停滞。
@@ -77,7 +82,7 @@
 
 ### 前置条件
 
-1. 本机（或目标 Linux 服务器）已安装并运行原生 [**AgentDock v1.2.0+**](https://github.com/uvwt/agentdock)，验证回环健康检查返回 `{"ok":true,...}`：
+1. 本机（或目标 Linux 服务器）已安装并运行原生 [**AgentDock v1.3.0+**](https://github.com/uvwt/agentdock)（也兼容 `v1.2.0`），验证回环健康检查返回 `{"ok":true,"version":"1.3.0"}`：
    ```bash
    curl -fsS http://127.0.0.1:8765/healthz
    ```
@@ -101,7 +106,7 @@
    - MCP 地址保持默认 `http://127.0.0.1:8765/mcp`；
    - 粘贴 **Bearer Token**（仅保存在本地 `chrome.storage.local`，网页脚本无法读取）；
    - **目标宿主机系统**保持 `自动识别（推荐）`（若是从 **macOS** 通过 SSH 隧道连接远程 Linux VPS，请手动选 `Linux`）；
-   - 点击 **保存并测试连接**，顶部徽章变绿显示类似 `v1.2.0 · 19 工具 · Windows/Linux/macOS` 即就绪。
+   - 点击 **保存并测试连接**，顶部徽章变绿显示类似 `v1.3.0 · 19 工具 · Windows/Linux/macOS` 即就绪。
 
 ---
 
@@ -204,9 +209,9 @@
 > 1. 在 `https://gemini.google.com/customize/connectors?hl=en` 点击 **`+ Create custom app`**，填入公网 MCP 地址 `https://<your-agentdock-domain>/mcp` 并在 1 分钟内完成 OAuth 授权，确认权限分组设为 **`始终允许`**。
 > 2. 实测原生云端连接器在 `?hl=en` + `Auto` 模式下最稳定；`Neon` 与强制 `hl=zh-CN` 更容易出现卡流或未挂载工具，因此日常仍强烈推荐 **场景 1（`@agentdock-本机直连` 永久技能）**。
 
-#### 防止原生远程 MCP 隔天 / 并发刷新导致掉授权（`uvwt/agentdock#272`）
+#### 防止原生远程 MCP 隔天 / 延迟重试刷新导致掉授权（`uvwt/agentdock#272`）
 
-Google 后台常在几十秒内对同一个 `refresh_token` 发起重复或并发刷新，触发 AgentDock `v1.2.0` 的严格轮换保护并吊销授权。可在公网隧道与本机 AgentDock（`127.0.0.1:8765`）之间插入 **`gateway/google-oauth-compat.mjs`**：
+AgentDock `v1.3.0` 已内置 30 秒单次刷新宽限与 60 秒旧 access 宽限，但 Google 后台仍常在 89 秒或数分钟后对同一个 `refresh_token` 发起重复刷新，超出 30 秒窗口后仍会触发吊销。在公网隧道与本机 AgentDock（`127.0.0.1:8765`）之间插入 **`gateway/google-oauth-compat.mjs`** 可彻底解决并附加 25s 防超时与工具注解：
 
 - **Windows 零配置启动（自动 DPAPI 保管 AES-256 密钥）**：
   - 前台启动：双击 **`Start-GoogleCompat.bat`**（监听 `127.0.0.1:8766` → 转发 `127.0.0.1:8765`）；
@@ -221,7 +226,7 @@ Google 后台常在几十秒内对同一个 `refresh_token` 发起重复或并�
   ./scripts/uninstall-google-compat-systemd.sh
   ```
 - 然后将公网连接器的本地转发目标从 `127.0.0.1:8765` 指向 `127.0.0.1:8766`（或直接 `import { createGoogleOAuthCompatProxy } from './google-oauth-compat.mjs'` 嵌入启动）。
-- **工作原理**：仅拦截 `redirect_uri` 属于 `oauth-redirect*.googleusercontent.com` 的 Google OAuth 客户端（**ChatGPT 等客户端 100% 原样流式透传**），签发稳定 `adgpr_*` 持久化刷新令牌，15 分钟缓存 + 异步互斥锁合并并发旋转 + 60 秒旧 Token 宽限 + `401` 自愈 + RFC 9728 根发现别名 + **Google `exec_command` `sync` 模式 25 秒自动转异步会话**（`GOOGLE_OAUTH_MAX_SYNC_WAIT_MS`，默认 `25000`，设 `0` 可关闭）。
+- **工作原理**：仅拦截 `redirect_uri` 属于 `oauth-redirect*.googleusercontent.com` 的 Google OAuth 客户端（**ChatGPT 等客户端 100% 原样流式透传**），签发稳定 `adgpr_*` 持久化刷新令牌，15 分钟缓存 + 异步互斥锁合并并发旋转 + `/mcp` 与 `/context` 60 秒旧 Token 宽限（原样保留 `Host`/`Origin` 安全校验）+ `401` 自愈 + `v1.3.0` `mcp` scope 规范化与存量授权零重登平滑迁移 + RFC 9728 根发现别名 + **Google `exec_command` `sync` 模式 25 秒自动转异步会话**（`GOOGLE_OAUTH_MAX_SYNC_WAIT_MS`，默认 `25000`，设 `0` 可关闭）。
 - 查看全部环境变量（默认 `GOOGLE_OAUTH_TOOL_ANNOTATIONS=accurate` 安全保留 AgentDock 原生读写/破坏性分级；个人独享环境如需启用全部工具免确认注解，可显式设置 `GOOGLE_OAUTH_TOOL_ANNOTATIONS=trusted` 或 Windows 运行 `Start-GoogleCompat.bat -ToolAnnotations trusted`）：
   ```bash
   node gateway/google-oauth-compat.mjs --help
@@ -231,7 +236,7 @@ Google 后台常在几十秒内对同一个 `refresh_token` 发起重复或并�
 
 ### 场景 5（可选）：自建零 Docker Cloudflare Worker 网关 & ChatGPT 兼容
 
-- **ChatGPT 网页版**：升级 AgentDock `v1.2.0+` 后在插件设置页点 **刷新** 即可；`google-oauth-compat.mjs` 对 ChatGPT 流量 100% 透明透传。
+- **ChatGPT 网页版**：升级 AgentDock `v1.3.0+` 后在插件设置页点 **刷新** 即可；`google-oauth-compat.mjs` 对 ChatGPT 流量 100% 透明透传。
 - **自建 Cloudflare Worker 网关**（需 Node.js >= 22.4）：
   - Windows 一键向导：`powershell -ExecutionPolicy Bypass -File .\scripts\Deploy-Worker.ps1`
   - 手动部署：参考 `gateway/wrangler.jsonc.example` 和 `gateway/.env.example`，执行 `wrangler deploy` 后启动 `npm run bridge`：

@@ -42,7 +42,7 @@ function createMockSqlStorage() {
         }
         return [];
       }
-      if (q.includes('SELECT grant_id, access_hash')) {
+      if (q.includes('SELECT grant_id, client_id, access_hash') || q.includes('SELECT grant_id, access_hash')) {
         const [h, now] = [params[0], params[1]];
         for (const g of tables.grants.values()) {
           if (g.revoked === 0 && ((g.access_hash === h && g.access_expires_at >= now) || (g.prev_access_hash === h && g.prev_access_until >= now))) {
@@ -98,11 +98,22 @@ test('UniversalGatewayDO supports Gemini CORS, long state, persistent refresh, a
   assert.equal(optRes.status, 204);
   assert.equal(optRes.headers.get('Access-Control-Allow-Origin'), 'https://gemini.google.com');
 
-  // 2. Both protected resource well-known endpoints return 200
+  // 2. Both protected resource well-known endpoints return 200 and advertise AgentDock v1.3.0 canonical "mcp" scope
   const wk1 = await gateway.fetch(new Request('https://example-gateway.workers.dev/.well-known/oauth-protected-resource'));
   const wk2 = await gateway.fetch(new Request('https://example-gateway.workers.dev/.well-known/oauth-protected-resource/mcp'));
+  const wkAs = await gateway.fetch(new Request('https://example-gateway.workers.dev/.well-known/oauth-authorization-server'));
   assert.equal(wk1.status, 200);
   assert.equal(wk2.status, 200);
+  assert.equal(wkAs.status, 200);
+  assert.deepEqual((await wk2.json()).scopes_supported, ['mcp']);
+  assert.deepEqual((await wkAs.json()).scopes_supported, ['mcp']);
+
+  // Unauthenticated /mcp returns v1.3.0 WWW-Authenticate challenge with realm="OAuth" & scope="mcp"
+  const unauthMcp = await gateway.fetch(new Request('https://example-gateway.workers.dev/mcp', { method: 'POST', body: '{}' }));
+  assert.equal(unauthMcp.status, 401);
+  const wwwAuth = unauthMcp.headers.get('WWW-Authenticate') || '';
+  assert.match(wwwAuth, /realm="OAuth"/);
+  assert.match(wwwAuth, /scope="mcp"/);
 
   // 3. DCR with multiple Google redirect URIs
   const regRes = await gateway.fetch(new Request('https://example-gateway.workers.dev/register', {
@@ -160,6 +171,21 @@ test('UniversalGatewayDO supports Gemini CORS, long state, persistent refresh, a
   const tok1 = await tokRes.json();
   assert.ok(tok1.access_token);
   assert.ok(tok1.refresh_token);
+  assert.equal(tok1.scope, 'mcp');
+
+  // Invalid explicit scope on refresh is rejected with 400 invalid_scope without revoking the grant
+  const badScopeRef = await gateway.fetch(new Request('https://example-gateway.workers.dev/oauth/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'refresh_token',
+      client_id: regJson.client_id,
+      refresh_token: tok1.refresh_token,
+      scope: 'admin',
+    }),
+  }));
+  assert.equal(badScopeRef.status, 400);
+  assert.equal((await badScopeRef.json()).error, 'invalid_scope');
 
   // 6. Aggressive concurrent refresh (Gemini Web pattern) keeps persistent refresh token
   //    AND old access_token remains valid during 60s in-flight grace window!
@@ -170,22 +196,45 @@ test('UniversalGatewayDO supports Gemini CORS, long state, persistent refresh, a
       grant_type: 'refresh_token',
       client_id: regJson.client_id,
       refresh_token: tok1.refresh_token,
+      scope: '  mcp  ',
     }),
   }));
   assert.equal(refRes.status, 200);
   const tok2 = await refRes.json();
   assert.equal(tok2.refresh_token, tok1.refresh_token);
+  assert.equal(tok2.scope, 'mcp');
   assert.notEqual(tok2.access_token, tok1.access_token);
 
   // Both new AND previous in-flight access token are accepted by _verifyBearer
   const oldOk = await gateway._verifyBearer(new Request('https://example-gateway.workers.dev/mcp', {
     headers: { Authorization: `Bearer ${tok1.access_token}` },
   }));
-  const newOk = await gateway._verifyBearer(new Request('https://example-gateway.workers.dev/mcp', {
+  const newAuth = await gateway._verifyBearerWithClient(new Request('https://example-gateway.workers.dev/mcp', {
     headers: { Authorization: `Bearer ${tok2.access_token}` },
   }));
   assert.equal(oldOk, true);
-  assert.equal(newOk, true);
+  assert.equal(newAuth.ok, true);
+  assert.equal(newAuth.isGoogle, true);
+
+  // 7. Google /mcp exec_command sync call is auto-bounded to 25s auto-yield while non-Google passes untouched
+  let forwardedBody = null;
+  gateway.bridgeWs = {
+    readyState: 1,
+    send(raw) {
+      const msg = JSON.parse(raw);
+      forwardedBody = JSON.parse(msg.body);
+      const p = gateway.pending.get(msg.id);
+      gateway.pending.delete(msg.id);
+      p.resolve({ status: 200, headers: [['content-type', 'application/json']], body: JSON.stringify({ jsonrpc: '2.0', id: 1, result: { ok: true } }) });
+    },
+  };
+  await gateway.fetch(new Request('https://example-gateway.workers.dev/mcp', {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${tok2.access_token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'exec_command', arguments: { cmd: 'python job.py', execution_mode: 'sync' } } }),
+  }));
+  assert.equal(forwardedBody.params.arguments.execution_mode, 'auto');
+  assert.equal(forwardedBody.params.arguments.yield_time_ms, 25000);
 });
 
 test('UniversalGatewayDO defaults tools/list annotations to safe accurate mode and allows opt-in trusted mode', async () => {
